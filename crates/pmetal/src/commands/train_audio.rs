@@ -26,6 +26,7 @@ pub(crate) async fn run_train_audio(
     export_mosh: bool,
     resume_from: Option<&str>,
     allow_unsafe_step_count: bool,
+    no_auto_chunk: bool,
     allow_oversized_batch: bool,
     ot_coupling: bool,
     sigma_matched_timesteps: bool,
@@ -61,7 +62,16 @@ pub(crate) async fn run_train_audio(
     /// internal) — flagging it upstream is the right next step, not
     /// something fixed here. 600 gives real margin below the observed
     /// ~700-750 crash range.
-    const SAFE_STEPS_PER_PROCESS: usize = 600;
+    ///
+    /// Overridable via `PMETAL_SAFE_STEPS_PER_PROCESS` — for the
+    /// auto-chunk integration test ONLY (testing real multi-leg
+    /// orchestration at 600-step legs would take tens of minutes; the
+    /// override lets the test exercise the identical code path with
+    /// tiny legs). Never set it for a real run.
+    let safe_steps_per_process: usize = std::env::var("PMETAL_SAFE_STEPS_PER_PROCESS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
 
     anyhow::ensure!(steps > 0, "--steps must be greater than 0");
     validate_timestep_flags(sigma_matched_timesteps, dist_shift)?;
@@ -99,18 +109,58 @@ pub(crate) async fn run_train_audio(
 
     let start_step = peek_start_step.unwrap_or(0);
     let steps_this_process = steps.saturating_sub(start_step);
-    if steps_this_process > SAFE_STEPS_PER_PROCESS && !allow_unsafe_step_count {
-        anyhow::bail!(
-            "refusing to run {steps_this_process} steps in a single process (target step {steps}, \
-             starting from {start_step}): this exceeds the {SAFE_STEPS_PER_PROCESS}-step safe margin \
-             below a measured real crash (`[metal::malloc] Resource limit (499000) exceeded` around \
-             step ~700-750 on a reference M1 Max — see the SAFE_STEPS_PER_PROCESS doc comment for the \
-             full bisection that ruled out a conventional memory leak). Chain shorter legs instead: \
-             run this command with a smaller --steps (e.g. {start_step} + {SAFE_STEPS_PER_PROCESS}), \
-             then re-invoke with --resume-from <output>/step_<N> and the ORIGINAL --steps to continue. \
-             Pass --allow-unsafe-step-count to bypass this check if you've verified your own hardware \
-             doesn't hit the same ceiling — the crash is a hard mid-run process abort, not a graceful stop."
-        );
+    if steps_this_process > safe_steps_per_process && !allow_unsafe_step_count {
+        if no_auto_chunk {
+            anyhow::bail!(
+                "refusing to run {steps_this_process} steps in a single process (target step {steps}, \
+                 starting from {start_step}): this exceeds the {safe_steps_per_process}-step safe margin \
+                 below a measured real crash (`[metal::malloc] Resource limit (499000) exceeded` around \
+                 step ~700-750 on a reference M1 Max — see the safe_steps_per_process doc comment for the \
+                 full bisection that ruled out a conventional memory leak). You passed --no-auto-chunk, so \
+                 chain shorter legs by hand: run this command with a smaller --steps (e.g. {start_step} + \
+                 {safe_steps_per_process}), then re-invoke with --resume-from <output>/step_<N> and the \
+                 ORIGINAL --steps to continue. Or drop --no-auto-chunk to have exactly that chain run for \
+                 you. Pass --allow-unsafe-step-count only if you've verified your own hardware doesn't hit \
+                 the same ceiling — the crash is a hard mid-run process abort, not a graceful stop."
+            );
+        }
+        // Auto-chunk (the default): orchestrate the chain of <=safe-step
+        // child legs this command previously told the user to run by hand.
+        // MUST stay multi-process — the Metal resource-ID budget is per
+        // process; an in-process loop would hit the exact ceiling this
+        // exists to avoid. Faithful resume makes the chain provably
+        // equivalent to one continuous run (see the resume-equivalence
+        // test), and `auto_chunk_equals_manual_chunking` proves the
+        // orchestrator itself spawns the identical legs.
+        return orchestrate_chunked_run(ChunkedRunArgs {
+            base_model_path,
+            dataset_path,
+            output_dir,
+            lora_r,
+            lora_alpha,
+            use_dora,
+            learning_rate,
+            batch_size,
+            steps,
+            seed,
+            warmup_steps,
+            checkpoint_every,
+            log_every,
+            probe_every,
+            probe_clips,
+            weight_decay,
+            export_mosh,
+            resume_from,
+            allow_oversized_batch,
+            ot_coupling,
+            sigma_matched_timesteps,
+            inpainting_mix,
+            dist_shift,
+            cfg_dropout,
+            dtype,
+            start_step,
+            leg_size: safe_steps_per_process,
+        });
     }
 
     let bridge_dtype = dtype.to_bridge_dtype();
@@ -266,6 +316,166 @@ fn validate_timestep_flags(sigma_matched_timesteps: bool, dist_shift: bool) -> a
     Ok(())
 }
 
+/// Everything the auto-chunk orchestrator needs to rebuild child argv.
+/// One field per `run_train_audio` arg (minus the per-process safety flags
+/// it manages itself), plus the resolved `start_step`/`leg_size`.
+struct ChunkedRunArgs<'a> {
+    base_model_path: &'a str,
+    dataset_path: &'a str,
+    output_dir: &'a str,
+    lora_r: usize,
+    lora_alpha: f32,
+    use_dora: bool,
+    learning_rate: f32,
+    batch_size: usize,
+    steps: usize,
+    seed: u64,
+    warmup_steps: usize,
+    checkpoint_every: usize,
+    log_every: usize,
+    probe_every: usize,
+    probe_clips: usize,
+    weight_decay: f32,
+    export_mosh: bool,
+    resume_from: Option<&'a str>,
+    allow_oversized_batch: bool,
+    ot_coupling: bool,
+    sigma_matched_timesteps: bool,
+    inpainting_mix: bool,
+    dist_shift: bool,
+    cfg_dropout: bool,
+    dtype: crate::TrainDtype,
+    start_step: usize,
+    leg_size: usize,
+}
+
+/// The leg boundaries (each leg's TARGET total step) an auto-chunked run
+/// splits into: `start_step + leg_size` increments, capped at `steps`.
+/// Pure — unit-tested directly, exercised end-to-end by
+/// `auto_chunk_equals_manual_chunking`.
+fn chunk_leg_targets(start_step: usize, steps: usize, leg_size: usize) -> Vec<usize> {
+    assert!(leg_size > 0, "leg_size must be > 0");
+    let mut targets = Vec::new();
+    let mut at = start_step;
+    while at < steps {
+        at = (at + leg_size).min(steps);
+        targets.push(at);
+    }
+    targets
+}
+
+/// Spawn the chain of child `train-audio` legs for a run whose remaining
+/// step count exceeds the per-process safe ceiling. Each child is THIS same
+/// executable with the same recipe args, a capped `--steps`, and (from the
+/// second leg on) `--resume-from <output>/step_<prev>`; `--export-mosh`
+/// goes only to the final leg (a mid-chain export would snapshot a
+/// half-trained adapter under the final artifact's name). stdout/stderr are
+/// inherited so the child legs' logs stream exactly like a single run's.
+fn orchestrate_chunked_run(a: ChunkedRunArgs<'_>) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()
+        .map_err(|e| anyhow::anyhow!("auto-chunk: cannot resolve current executable: {e}"))?;
+    let targets = chunk_leg_targets(a.start_step, a.steps, a.leg_size);
+    tracing::info!(
+        "auto-chunk: {} -> {} steps as {} legs of <={} steps each (per-process Metal \
+         resource-ID ceiling; faithful bit-exact resume between legs)",
+        a.start_step,
+        a.steps,
+        targets.len(),
+        a.leg_size,
+    );
+
+    let mut prev_target: Option<usize> = None;
+    for (i, &target) in targets.iter().enumerate() {
+        let is_final = i == targets.len() - 1;
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("train-audio")
+            .args(["--base-model", a.base_model_path])
+            .args(["--dataset", a.dataset_path])
+            .args(["--output", a.output_dir])
+            .args(["--lora-r", &a.lora_r.to_string()])
+            .args(["--lora-alpha", &a.lora_alpha.to_string()])
+            .args(["--learning-rate", &a.learning_rate.to_string()])
+            .args(["--batch-size", &a.batch_size.to_string()])
+            .args(["--steps", &target.to_string()])
+            .args(["--seed", &a.seed.to_string()])
+            .args(["--warmup-steps", &a.warmup_steps.to_string()])
+            .args(["--checkpoint-every", &a.checkpoint_every.to_string()])
+            .args(["--log-every", &a.log_every.to_string()])
+            .args(["--probe-every", &a.probe_every.to_string()])
+            .args(["--probe-clips", &a.probe_clips.to_string()])
+            .args(["--weight-decay", &a.weight_decay.to_string()])
+            .args(["--dtype", match a.dtype {
+                crate::TrainDtype::Fp32 => "fp32",
+                crate::TrainDtype::Bf16 => "bf16",
+                crate::TrainDtype::Fp16 => "fp16",
+            }]);
+        if a.use_dora {
+            cmd.arg("--use-dora");
+        }
+        if a.allow_oversized_batch {
+            cmd.arg("--allow-oversized-batch");
+        }
+        if a.ot_coupling {
+            cmd.arg("--ot-coupling");
+        }
+        if a.sigma_matched_timesteps {
+            cmd.arg("--sigma-matched-timesteps");
+        }
+        if a.inpainting_mix {
+            cmd.arg("--inpainting-mix");
+        }
+        if !a.dist_shift {
+            cmd.arg("--no-dist-shift");
+        }
+        if a.cfg_dropout {
+            cmd.arg("--cfg-dropout");
+        }
+        // Leg 1 continues the caller's own --resume-from (if any); later
+        // legs continue the previous leg's final-step checkpoint (train()
+        // always saves at its final step, so this dir is guaranteed).
+        match (i, a.resume_from, prev_target) {
+            (0, Some(rf), _) => {
+                cmd.args(["--resume-from", rf]);
+            }
+            (0, None, _) => {}
+            (_, _, Some(prev)) => {
+                let prev_dir = std::path::Path::new(a.output_dir).join(format!("step_{prev}"));
+                cmd.args(["--resume-from", &prev_dir.to_string_lossy()]);
+            }
+            (_, _, None) => unreachable!("non-first leg always has a previous target"),
+        }
+        if is_final && a.export_mosh {
+            cmd.arg("--export-mosh");
+        }
+
+        tracing::info!("auto-chunk: leg {}/{} -> step {target}", i + 1, targets.len());
+        let status = cmd
+            .status()
+            .map_err(|e| anyhow::anyhow!("auto-chunk: failed to spawn leg {}: {e}", i + 1))?;
+        if !status.success() {
+            anyhow::bail!(
+                "auto-chunk: leg {}/{} (target step {target}) failed with {status} — the last \
+                 completed leg's checkpoint is intact; re-running this same command resumes the \
+                 chain from it (fix the underlying error first, see the leg's log above)",
+                i + 1,
+                targets.len(),
+            );
+        }
+        let expected = std::path::Path::new(a.output_dir).join(format!("step_{target}"));
+        anyhow::ensure!(
+            expected.is_dir(),
+            "auto-chunk: leg {}/{} exited 0 but its checkpoint '{}' is missing — refusing to \
+             continue the chain on a phantom leg",
+            i + 1,
+            targets.len(),
+            expected.display(),
+        );
+        prev_target = Some(target);
+    }
+    tracing::info!("auto-chunk: all {} legs complete (step {})", targets.len(), a.steps);
+    Ok(())
+}
+
 /// Estimated physical memory footprint of one `train-audio` process, in GB.
 ///
 /// Linear model fit to four direct measurements of `phys_footprint` (via
@@ -414,5 +624,29 @@ mod tests {
         assert!(w.is_some(), "bypassed refusal must still warn");
         // sysctl unavailable (0.0 RAM) disables the check entirely.
         assert!(check_footprint(64, 0.0, false).unwrap().is_none());
+    }
+
+    /// RED-proved 2026-08-14 against an off-by-one sabotage (targets
+    /// stepping past `steps` instead of capping).
+    #[test]
+    fn chunk_leg_targets_cover_exactly_the_remaining_steps() {
+        // The real production shape: 1200 steps, 600-step ceiling.
+        assert_eq!(chunk_leg_targets(0, 1200, 600), vec![600, 1200]);
+        // Uneven tail leg.
+        assert_eq!(chunk_leg_targets(0, 1600, 600), vec![600, 1200, 1600]);
+        // Resuming mid-run.
+        assert_eq!(chunk_leg_targets(600, 1200, 600), vec![1200]);
+        assert_eq!(chunk_leg_targets(500, 1700, 600), vec![1100, 1700]);
+        // Degenerate: nothing remaining.
+        assert_eq!(chunk_leg_targets(1200, 1200, 600), Vec::<usize>::new());
+        // Every leg must be <= leg_size and strictly increasing to `steps`.
+        let t = chunk_leg_targets(37, 2000, 600);
+        let mut prev = 37;
+        for &x in &t {
+            assert!(x - prev <= 600, "leg {prev}->{x} exceeds the ceiling");
+            assert!(x > prev);
+            prev = x;
+        }
+        assert_eq!(prev, 2000);
     }
 }

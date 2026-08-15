@@ -166,6 +166,18 @@ pub struct TrainAudioArgs {
     #[arg(long = "allow-unsafe-step-count")]
     pub allow_unsafe_step_count: bool,
 
+    /// Disable automatic multi-process chunking. By DEFAULT, a run whose
+    /// remaining step count exceeds the per-process safe ceiling (~600; see
+    /// `--allow-unsafe-step-count`) is now orchestrated automatically: the
+    /// parent process spawns a chain of child `train-audio` legs of <=600
+    /// steps each, linked by faithful `--resume-from` (bit-exact, proven by
+    /// the resume-equivalence test), with `--export-mosh` deferred to the
+    /// final leg. One command, no hand-written leg scripts. Pass this flag
+    /// to get the old behavior instead (refuse with instructions when the
+    /// step count exceeds the ceiling).
+    #[arg(long = "no-auto-chunk")]
+    pub no_auto_chunk: bool,
+
     /// Bypass the pre-flight memory-footprint check. By default,
     /// `train-audio` REFUSES a `--batch-size` whose estimated physical
     /// footprint (~13 GB fixed + ~9 GB per batch item, measured on the
