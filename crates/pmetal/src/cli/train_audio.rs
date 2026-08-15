@@ -148,6 +148,22 @@ pub struct TrainAudioArgs {
     #[arg(long = "allow-unsafe-step-count")]
     pub allow_unsafe_step_count: bool,
 
+    /// Bypass the pre-flight memory-footprint check. By default,
+    /// `train-audio` REFUSES a `--batch-size` whose estimated physical
+    /// footprint (~13 GB fixed + ~9 GB per batch item, measured on the
+    /// reference SA3-medium/T_lat=216 workload — see
+    /// `estimate_footprint_gb`'s doc comment) exceeds 70% of physical RAM,
+    /// and warns above 55%. The refusal exists because exceeding RAM does
+    /// not fail loudly: macOS grows the swapfile and the run silently
+    /// THRASHES (measured: batch=4 on a 64 GB M1 Max = 49 GB footprint →
+    /// 12.65 s/step instead of ~1.1 s — worse per-sample than batch=1).
+    /// MLX's Metal-backed memory is invisible to RSS, so Activity Monitor's
+    /// process list won't show you why. Only pass this for a genuinely
+    /// different workload (shorter T_lat, smaller model) after measuring
+    /// footprint yourself (`footprint -p <pid>`).
+    #[arg(long = "allow-oversized-batch")]
+    pub allow_oversized_batch: bool,
+
     /// Minibatch OT (optimal-transport) noise coupling — matches the
     /// official recipe's `ot_coupling=True`
     /// (`~/AI/stable-audio-3/scripts/train_lora.py:187`, hardcoded, not a

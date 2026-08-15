@@ -24,6 +24,7 @@ pub(crate) async fn run_train_audio(
     export_mosh: bool,
     resume_from: Option<&str>,
     allow_unsafe_step_count: bool,
+    allow_oversized_batch: bool,
     ot_coupling: bool,
     sigma_matched_timesteps: bool,
     inpainting_mix: bool,
@@ -62,6 +63,10 @@ pub(crate) async fn run_train_audio(
 
     anyhow::ensure!(steps > 0, "--steps must be greater than 0");
     validate_timestep_flags(sigma_matched_timesteps, dist_shift)?;
+    match check_footprint(batch_size, physical_ram_gb(), allow_oversized_batch)? {
+        Some(warning) => tracing::warn!("{warning}"),
+        None => {}
+    }
 
     // If resuming, peek the checkpoint's metadata FIRST (cheap — just reads
     // metadata.json) purely to know `start_step` for the SAFE_STEPS_PER_PROCESS
@@ -257,6 +262,97 @@ fn validate_timestep_flags(sigma_matched_timesteps: bool, dist_shift: bool) -> a
     Ok(())
 }
 
+/// Estimated physical memory footprint of one `train-audio` process, in GB.
+///
+/// Linear model fit to four direct measurements of `phys_footprint` (via
+/// `footprint -p <pid>`; MLX's Metal-backed memory is INVISIBLE to RSS —
+/// `ps`/`time -l` report ~1.2 GB for a run actually using 22 GB) on the
+/// reference workload (SA3-medium DiT, DoRA r=16 on 228 targets, T_lat=216,
+/// fp32, 2026-08-14 M1 Max):
+///
+///   batch=1 → 22 GB, batch=2 → 31 GB, batch=3 → 40 GB, batch=4 → 49 GB
+///
+/// i.e. ~13 GB fixed (weights + adapter + AdamW state + graph) plus ~9 GB
+/// per batch item (activations retained for backward). All four points fit
+/// within 0.5 GB. If the Gram-trick DoRA norm ever lands (it frees ~5 GB of
+/// retained [out,in] buffers), re-measure and revise BOTH constants.
+fn estimate_footprint_gb(batch_size: usize) -> f64 {
+    const FIXED_GB: f64 = 13.0;
+    const PER_BATCH_ITEM_GB: f64 = 9.0;
+    FIXED_GB + PER_BATCH_ITEM_GB * batch_size as f64
+}
+
+/// Physical RAM in GB via `sysctl -n hw.memsize` (0.0 if unavailable, which
+/// disables the check rather than false-refusing). A subprocess rather than
+/// `libc::sysctlbyname` because this crate denies `unsafe` — one process
+/// spawn per training run is free.
+fn physical_ram_gb() -> f64 {
+    std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|bytes| bytes as f64 / (1u64 << 30) as f64)
+        .unwrap_or(0.0)
+}
+
+/// Pre-flight memory check: refuse a batch size that will predictably
+/// thrash, warn about one that is tight. Pure (testable) — the caller feeds
+/// in `physical_ram_gb()`.
+///
+/// Thresholds: refuse above 70% of physical RAM, warn above 55%. These are
+/// bracketed by direct measurement, not chosen round: batch=3 on 64 GB
+/// (40 GB = 62.5%) ran healthy at 1.087 s/step, while batch=4 (49 GB =
+/// 76.6%) THRASHED — macOS needs real headroom for itself, so the line
+/// sits between those two observed points. (An earlier draft used 80% and
+/// the refusal test caught it waving through the exact measured thrash
+/// case it exists to prevent.) Rationale for refusing rather than warning
+/// at the top end: exceeding effective RAM does not fail loudly — macOS
+/// silently grows the swapfile and the run THRASHES (measured, batch=4 on
+/// 64 GB: free RAM 35 GB→0.1 GB, compressor 0.6→16.5 GB, swapfile
+/// 4→11.3 GB, and 12.65 s/step instead of ~1.1 — WORSE per-sample than
+/// batch=1, for a whole overnight run). `allow_oversized_batch` bypasses
+/// the refusal (downgrades it to the warning) for genuinely different
+/// workloads.
+///
+/// Returns `Ok(None)` (fine), `Ok(Some(warning))` (run, but log it), or
+/// `Err` (refuse).
+fn check_footprint(
+    batch_size: usize,
+    ram_gb: f64,
+    allow_oversized_batch: bool,
+) -> anyhow::Result<Option<String>> {
+    if ram_gb <= 0.0 {
+        return Ok(None); // sysctl unavailable — don't false-refuse
+    }
+    let est = estimate_footprint_gb(batch_size);
+    let frac = est / ram_gb;
+    if frac > 0.70 && !allow_oversized_batch {
+        anyhow::bail!(
+            "refusing --batch-size {batch_size}: estimated footprint ~{est:.0} GB is {pct:.0}% of \
+             this machine's {ram_gb:.0} GB physical RAM (threshold 70%). Exceeding RAM does not \
+             fail loudly — macOS grows the swapfile and the run silently thrashes (measured on a \
+             64 GB M1 Max: batch=4 → 49 GB → 12.65 s/step vs ~1.1 s healthy, worse per-sample \
+             than batch=1, invisible to RSS/Activity Monitor). Use a smaller --batch-size (the \
+             largest estimated under {limit:.0} GB here), or pass --allow-oversized-batch if your workload is genuinely \
+             smaller than the reference this estimate was measured on (see \
+             estimate_footprint_gb's doc comment).",
+            pct = frac * 100.0,
+            limit = ram_gb * 0.70,
+        );
+    }
+    if frac > 0.55 {
+        return Ok(Some(format!(
+            "--batch-size {batch_size}: estimated footprint ~{est:.0} GB is {pct:.0}% of {ram_gb:.0} GB \
+             physical RAM — tight. Close memory-heavy apps (browsers, editors) before a long run, \
+             and check `footprint -p <pid>` (NOT RSS) if steps slow down.",
+            pct = frac * 100.0,
+        )));
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +371,44 @@ mod tests {
         assert!(validate_timestep_flags(true, false).is_ok()); // the explicit pair
         assert!(validate_timestep_flags(false, true).is_ok()); // default recipe
         assert!(validate_timestep_flags(false, false).is_ok()); // dist_shift opted out alone
+    }
+
+    /// The estimator must reproduce all four direct `phys_footprint`
+    /// measurements (2026-08-14 M1 Max reference workload) within 0.5 GB.
+    /// RED-proved 2026-08-14 against deliberately-wrong constants.
+    #[test]
+    fn footprint_estimate_matches_all_four_measured_points() {
+        for (batch, measured_gb) in [(1usize, 22.0f64), (2, 31.0), (3, 40.0), (4, 49.0)] {
+            let est = estimate_footprint_gb(batch);
+            assert!(
+                (est - measured_gb).abs() <= 0.5,
+                "batch={batch}: estimate {est:.1} GB vs measured {measured_gb} GB"
+            );
+        }
+    }
+
+    /// batch=4 on the reference 64 GB machine is the measured thrash case —
+    /// the check must refuse it, and the refusal must name the bypass flag.
+    #[test]
+    fn footprint_check_refuses_the_measured_thrash_case() {
+        let err = check_footprint(4, 64.0, false).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("--allow-oversized-batch"), "must name the bypass: {msg}");
+        assert!(msg.contains("--batch-size"), "must name the lever: {msg}");
+    }
+
+    #[test]
+    fn footprint_check_boundaries() {
+        // batch=3 on 64 GB = 40/64 = 62.5% — measured HEALTHY (1.087 s/step)
+        // -> must not refuse, but is tight enough to warn.
+        let w = check_footprint(3, 64.0, false).unwrap();
+        assert!(w.is_some(), "62.5% should warn, not refuse");
+        // batch=2 on 64 GB = 31/64 = 48% -> silent pass.
+        assert!(check_footprint(2, 64.0, false).unwrap().is_none());
+        // Bypass downgrades the refusal to the warning, never silences it.
+        let w = check_footprint(4, 64.0, true).unwrap();
+        assert!(w.is_some(), "bypassed refusal must still warn");
+        // sysctl unavailable (0.0 RAM) disables the check entirely.
+        assert!(check_footprint(64, 0.0, false).unwrap().is_none());
     }
 }
