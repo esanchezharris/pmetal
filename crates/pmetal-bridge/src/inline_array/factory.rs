@@ -247,6 +247,45 @@ impl InlineArray {
         }
     }
 
+    /// Split an explicit MLX PRNG key into two independent child keys —
+    /// mirrors `mlx::core::random::split`, and (paired with
+    /// [`Self::random_normal_with_key`]) lets a caller manage its own PRNG
+    /// key sequence instead of relying on MLX's hidden global default
+    /// `KeySequence` (which has no public getter/setter and so cannot be
+    /// checkpointed). See `pmetal_trainer::audio_diffusion`'s faithful-resume
+    /// RNG state for the actual use.
+    pub fn random_split(key: &Self) -> (Self, Self) {
+        let mut a = MaybeUninit::<RawBuf>::uninit();
+        let mut b = MaybeUninit::<RawBuf>::uninit();
+        unsafe {
+            mlx_inline_random_split(a.as_mut_ptr(), b.as_mut_ptr(), &key.raw);
+            (
+                Self { raw: a.assume_init() },
+                Self { raw: b.assume_init() },
+            )
+        }
+    }
+
+    /// Sample from the standard normal distribution using an explicit PRNG
+    /// key rather than MLX's hidden global default `KeySequence` — the
+    /// checkpointable counterpart to [`Self::random_normal`]. See
+    /// [`Self::random_split`]'s doc comment.
+    pub fn random_normal_with_key(shape: &[i32], dtype: i32, key: &Self) -> Self {
+        let mut dst = MaybeUninit::<RawBuf>::uninit();
+        unsafe {
+            mlx_inline_random_normal_with_key(
+                dst.as_mut_ptr(),
+                shape.as_ptr(),
+                shape.len() as i32,
+                dtype,
+                &key.raw,
+            );
+            Self {
+                raw: dst.assume_init(),
+            }
+        }
+    }
+
     /// Random integers in [low, high) with given shape and dtype.
     pub fn random_randint(low: i32, high: i32, shape: &[i32], dtype: i32) -> Self {
         let mut dst = MaybeUninit::<RawBuf>::uninit();

@@ -89,7 +89,23 @@ impl DoraLinear {
         // Initialize magnitude with column norms of base weight
         // weight is [out, in], so we want norms along dim 1 to get [out, 1]
         // Use sum_axis(axis, keep_dims)
-        let magnitude = weight.square().sum_axis(1, true).sqrt();
+        //
+        // `magnitude` is a TRAINABLE DoRA parameter (see `extra_params()`
+        // below), so — like `lora_a`/`lora_b` above — it must stay fp32
+        // regardless of `weight`'s own dtype. Before `pmetal train-audio
+        // --dtype {bf16,fp16}` existed, `weight` was always fp32 already (the
+        // frozen base model was unconditionally upconverted to fp32 before
+        // any adapter was built), so this derived value came out fp32 "for
+        // free" and no cast was needed. With a lower-precision base model,
+        // `.square().sum_axis().sqrt()` would otherwise silently inherit
+        // `weight`'s (now non-fp32) dtype, breaking the "adapter + optimizer
+        // state stays fp32" mixed-precision invariant for every DoRA layer
+        // (the official recipe's own default adapter type). Cast explicitly.
+        let magnitude = weight
+            .square()
+            .sum_axis(1, true)
+            .sqrt()
+            .as_dtype(pmetal_bridge::compat::Dtype::Float32.as_i32());
 
         // Clone bias if present
         let bias = linear.bias.value.as_ref().cloned();
@@ -259,6 +275,67 @@ impl DoraLinear {
         }
     }
 
+    /// Forward pass using the DoRA **exact** column norm, computed on
+    /// `V = weight + scale * (lora_b @ lora_a)` rather than `forward()`'s
+    /// `||weight||_col`-only approximation.
+    ///
+    /// `forward()` above is documented as an approximation that is "exact at
+    /// init (B=0) and accurate throughout training when the low-rank update
+    /// is small relative to the frozen weight magnitude" — i.e. it drifts as
+    /// the adapter strengthens. Mosh's production merge path
+    /// (`service/sa3/lora_merge.py::apply_dora`) and this crate's own
+    /// [`Self::merge`] both use the exact norm on `V`, not on `weight` alone.
+    /// This method closes that gap for callers (currently only
+    /// `pmetal_lora::stable_audio3_lora::Sa3DitLora`) that need train-time
+    /// forward output to match the exact post-merge/post-export math
+    /// bit-for-bit, at the cost of materializing the full `[out, in]` `V`
+    /// matrix every call (`O(out*in)`, vs. `forward()`'s `O(r)` factored
+    /// path) — so this is intentionally NOT swapped in as the default
+    /// `forward()` for every other DoRA architecture in this crate, which
+    /// still wants the cheaper approximate path for training throughput.
+    ///
+    /// Uses `1e-12` as the norm-safety epsilon (matching
+    /// `lora_merge.py`'s `apply_dora` exactly), not `forward()`'s `1e-6`.
+    pub fn forward_exact(&mut self, x: &Array) -> Result<Array, LoraError> {
+        if self.merged {
+            let y = x.matmul(&self.weight.t());
+            if let Some(ref bias) = self.bias {
+                return Ok(y.add(bias));
+            }
+            return Ok(y);
+        }
+
+        // Base projection + low-rank correction, same factored computation as
+        // forward() (algebraically equal to `x @ V.T` where
+        // `V = weight + scale * lora_b @ lora_a`).
+        let y_base = x.matmul(&self.weight.t());
+        let xa = if self.training && self.lora_dropout > 0.0 {
+            crate::lora::apply_dropout(x, self.lora_dropout)?.matmul(&self.lora_a.t())
+        } else {
+            x.matmul(&self.lora_a.t())
+        };
+        let xab = xa.matmul(&self.lora_b.t());
+        let scale_arr = Array::from_f32(self.scale);
+        let y_combined = y_base.add(&xab.multiply(&scale_arr));
+
+        // Exact per-row L2 norm of V = weight + scale * (lora_b @ lora_a).
+        // This is the O(out*in) materialization forward() avoids.
+        let ba = self.lora_b.matmul(&self.lora_a);
+        let v = self.weight.add(&ba.multiply(&scale_arr));
+        let v_row_norm = v.square().sum_axis(1, true).sqrt();
+        let eps = Array::from_f32(1e-12);
+        let norm_safe = v_row_norm.add(&eps);
+
+        let scale_factor = self.magnitude.divide(&norm_safe).squeeze_axes(&[-1]);
+        let y = y_combined.multiply(&scale_factor);
+
+        if let Some(ref bias) = self.bias {
+            Ok(y.add(bias))
+        } else {
+            Ok(y)
+        }
+    }
+
     /// Merge DoRA weights into the base weight for efficient inference.
     ///
     /// Computes the final effective weight matrix:
@@ -374,6 +451,59 @@ mod tests {
         assert_eq!(output.shape(), &[2, 4, 64]);
     }
 
+    /// Documents a real, measured consequence of `pmetal train-audio --dtype
+    /// bf16` (or `fp16`): lowering the FROZEN base weight's precision does
+    /// NOT make a DoRA (or LoRA) layer's *output* low-precision, because
+    /// `forward()`'s combining step (`y_base.add(xab.multiply(scale))`) adds
+    /// a bf16 `y_base` to an fp32 LoRA branch (`lora_a`/`lora_b`/`magnitude`
+    /// are unconditionally fp32 — see `from_linear`'s doc comment above) —
+    /// and the underlying MLX `add` promotes mixed-dtype operands to the
+    /// wider type (standard numpy-style promotion, delegated straight to the
+    /// real MLX C API by the `binop!` macro in
+    /// `pmetal_bridge::inline_array::mod`). So the output of every DoRA/LoRA
+    /// layer is fp32 regardless of the base model's `--dtype`, which then
+    /// promotes the FOLLOWING layer's own frozen-weight matmul back to fp32
+    /// too (its activation input is now fp32). With all 228 SA3 DiT target
+    /// layers LoRA/DoRA-wrapped, this chains through nearly the entire
+    /// forward pass — real end-to-end benchmarking (`pmetal train-audio
+    /// --dtype bf16` vs the fp32 default, batch=4, N=30 steps median after
+    /// warmup, back-to-back under matched load) measured bf16 as SLOWER than
+    /// fp32 (not merely a wash): the lower-precision base weight buys
+    /// ~nothing in compute (almost every matmul ends up promoted to fp32
+    /// anyway) while every layer boundary pays extra dtype-cast overhead
+    /// converting the frozen bf16/fp16 weight up to fp32 for its own matmul.
+    /// A real speedup would need the adapter math itself computed at the
+    /// lower precision too (out of scope here — this project's task was
+    /// "add `--dtype`", not "redesign the LoRA/DoRA forward path").
+    #[test]
+    fn dora_forward_output_stays_fp32_even_with_a_lowered_base_weight() {
+        use pmetal_bridge::compat::Dtype;
+
+        let mut base = nn::Linear::new(32, 64, true).unwrap();
+        base.weight.value = base.weight.value.as_dtype(Dtype::Bfloat16.as_i32());
+        base.bias.value = base.bias.value.as_ref().map(|b| b.as_dtype(Dtype::Bfloat16.as_i32()));
+
+        let mut dora = DoraLinear::from_linear(&base, 4, 8.0, false).unwrap();
+        assert_eq!(Dtype::from_raw(dora.weight.dtype_raw()), Dtype::Bfloat16, "frozen base weight IS bf16");
+        assert_eq!(
+            Dtype::from_raw(dora.magnitude.dtype_raw()),
+            Dtype::Float32,
+            "trainable magnitude stays fp32 (the explicit cast this test guards)"
+        );
+
+        let x = pmetal_bridge::compat::random::normal(&[2, 4, 32], Dtype::Bfloat16);
+        let output = dora.forward(&x).unwrap();
+        assert_eq!(
+            Dtype::from_raw(output.dtype_raw()),
+            Dtype::Float32,
+            "even with a bf16 base weight AND bf16 input, the DoRA combine step \
+             (mixing with the fp32 lora_a/lora_b/magnitude branch) promotes the \
+             layer's OUTPUT back to fp32 — this is the mechanism behind the \
+             measured bf16-is-not-faster-than-fp32 benchmark result, not a bug \
+             in this test"
+        );
+    }
+
     #[test]
     fn test_dora_merge_unmerge_roundtrip() {
         let mut dora = DoraLinear::new(32, 64, 4, 8.0, false, false).unwrap();
@@ -420,6 +550,82 @@ mod tests {
         assert!(dora.unmerge().is_ok());
         assert!(!dora.merged);
         assert!(dora.original_weight.is_none());
+    }
+
+    #[test]
+    fn test_dora_forward_exact_matches_mosh_apply_dora_formula() {
+        // Isolated math test (no DiT/architecture involved): with lora_b
+        // forced to a fixed NON-ZERO value, forward()'s ||W||-only
+        // approximation and forward_exact()'s ||V||-exact norm must diverge
+        // (proving this test actually exercises the fix), while
+        // forward_exact() must match a from-scratch hand-recomputation of
+        // Mosh's production `apply_dora` formula
+        // (`service/sa3/lora_merge.py::apply_dora`):
+        //   V = W_f32 + scaling*strength*(B@A)   (strength=1.0 at train time)
+        //   norm = row_L2_norm(V)
+        //   V_hat = V / (norm + 1e-12)
+        //   W' = V_hat * magnitude[:, None]
+        let in_features = 4;
+        let out_features = 3;
+        let rank = 2;
+        let alpha = 8.0_f32; // scale = alpha / rank = 4.0 (use_rslora=false)
+        let mut dora = DoraLinear::new(in_features, out_features, rank, alpha, false, false).unwrap();
+
+        // Zero-init B would make forward()'s approximation exact (V=W at
+        // init), which would defeat the point of this test — force B
+        // non-zero so the two norms genuinely differ.
+        dora.lora_b = pmetal_bridge::compat::random::normal(
+            &[out_features, rank],
+            pmetal_bridge::compat::Dtype::Float32,
+        );
+
+        let x =
+            pmetal_bridge::compat::random::normal(&[1, in_features], pmetal_bridge::compat::Dtype::Float32);
+
+        let approx_out = dora.forward(&x).unwrap();
+        let exact_out = dora.forward_exact(&x).unwrap();
+        let approx_vs_exact = approx_out
+            .subtract(&exact_out)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        println!("approx (forward) vs exact (forward_exact) divergence: {approx_vs_exact}");
+        assert!(
+            approx_vs_exact > 1e-4,
+            "expected forward() (approx) and forward_exact() to diverge with non-zero lora_b, \
+             but they matched within {approx_vs_exact} — the fixture isn't exercising the fix"
+        );
+
+        // Hand-recompute Mosh's exact apply_dora formula directly from the
+        // SAME weight/A/B/magnitude tensors, independent of any DoraLinear
+        // method (including forward_exact itself).
+        let scale = alpha / rank as f32;
+        let ba = dora.lora_b.matmul(&dora.lora_a).unwrap();
+        let v = dora
+            .weight
+            .add(&ba.multiply(&Array::from_f32(scale)).unwrap())
+            .unwrap();
+        let row_norm = v.square().unwrap().sum_axis(1, true).unwrap().sqrt().unwrap();
+        let v_hat = v.divide(&row_norm.add(&Array::from_f32(1e-12)).unwrap()).unwrap();
+        let w_final = v_hat.multiply(&dora.magnitude).unwrap();
+        let expected = x.matmul(&w_final.t()).unwrap();
+
+        let diff = exact_out
+            .subtract(&expected)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max(None)
+            .unwrap()
+            .item::<f32>();
+        println!("forward_exact() vs hand-computed Mosh apply_dora formula: max_abs_diff = {diff}");
+        assert!(
+            diff < 1e-5,
+            "forward_exact() vs hand-computed Mosh apply_dora formula differ by {diff} (max abs)"
+        );
     }
 
     #[test]

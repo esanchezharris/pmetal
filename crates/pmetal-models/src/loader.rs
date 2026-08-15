@@ -1717,6 +1717,287 @@ fn remap_bert_weight_name(hf_name: &str) -> String {
     format!("model.{name}")
 }
 
+// ── Stable Audio 3 (SA3) medium DiT weight loading (Phase 1) ───────────────
+//
+// See `crate::architectures::stable_audio3` for the model itself. Two
+// loading paths, clearly separated:
+//
+//   1. `rename_sa3_dit_key` / `load_sa3_dit_weights` — the PRIMARY, TESTED
+//      path. `dit_medium_f16.npz` (the only real checkpoint that exists
+//      locally — Phase 0 already established there is no raw PyTorch
+//      checkpoint on disk) is ALREADY in MLX-format key space (it was
+//      produced by `dit_mlx_medium.py::convert_weights` at some point
+//      upstream), so this only needs a handful of small renames to match
+//      our `Sa3Dit` struct's own `ModuleParameters` leaf names, plus a shape
+//      squeeze for the two 1x1-conv weights.
+//   2. `pytorch_to_mlx_sa3_key` — a FALLBACK path implementing the
+//      documented PyTorch→MLX rename rules from
+//      `dit_mlx_medium.py::convert_weights` (prefix strip, `.gamma`→
+//      `.weight`, conv axis transpose, `to_local_embed.{0,2}.`→
+//      `to_local_embed.seq.{0,2}.`), for a raw `stable-audio-3-medium`
+//      safetensors checkpoint if one ever becomes available. **UNTESTED**
+//      end-to-end (no such checkpoint exists locally to test against) —
+//      only the string-transform logic itself is unit-tested below. Its
+//      output feeds into `rename_sa3_dit_key` (both land in the same
+//      MLX-format key space), so the pipeline is: raw PyTorch key →
+//      `pytorch_to_mlx_sa3_key` → MLX-format key → `rename_sa3_dit_key` →
+//      Rust param path.
+
+/// The 4 keys present in `dit_medium_f16.npz` that are legitimately NOT part
+/// of the [`crate::architectures::stable_audio3::Sa3Dit`] module — empirically
+/// confirmed (not assumed) by loading the real Python `DiT` class with
+/// `load_weights(..., strict=True)`, which rejects exactly these 4 as
+/// "not in model":
+///
+///   - `cond.padding_embedding`, `cond.seconds_total_bias`,
+///     `cond.seconds_total_weight` — weights for the `seconds_total`
+///     conditioner, a standalone module the plan permanently excludes from
+///     the LoRA target list (and which `dit_mlx_medium.py`'s `DiT` class
+///     never even instantiates — there's no `self.cond = ...` anywhere in
+///     it). It's a leftover from whatever the checkpoint was originally
+///     exported from, not something this DiT port needs.
+///   - `transformer.rotary_pos_emb.inv_freq` — a legacy RoPE buffer from an
+///     earlier module shape; the current `DiT` computes RoPE inline via
+///     `mx.fast.rope`/`Array::rope` per call (no stored `inv_freq`), so this
+///     key is dead weight in the checkpoint.
+///
+/// A silent partial load is the most dangerous failure mode for this model
+/// (plan's own words) — [`load_sa3_dit_weights`] therefore treats ANY key
+/// outside this exact list that doesn't match an `Sa3Dit` param as a hard
+/// error, not a silent skip.
+pub const SA3_KNOWN_EXCLUDED_KEYS: &[&str] = &[
+    "cond.padding_embedding",
+    "cond.seconds_total_bias",
+    "cond.seconds_total_weight",
+    "transformer.rotary_pos_emb.inv_freq",
+];
+
+/// Rename one raw MLX-format SA3 DiT checkpoint key (as it appears in
+/// `dit_medium_f16.npz`, or a safetensors re-save of it that preserves key
+/// names) to the dotted `ModuleParameters` leaf path
+/// [`crate::architectures::stable_audio3::Sa3Dit`] actually exposes.
+///
+/// Returns `None` for the 4 [`SA3_KNOWN_EXCLUDED_KEYS`]. Every other key is
+/// assumed to belong to the model — [`load_sa3_dit_weights`] verifies this
+/// assumption after renaming (any renamed key that still doesn't match an
+/// `Sa3Dit` leaf is a hard error, never a silent skip).
+///
+/// Most keys need no rename at all — `Sa3Dit`'s field names were chosen to
+/// mirror the checkpoint directly. The exceptions, all from Python spelling
+/// a `[Linear, None, Linear]` list under a name also used for something else
+/// (see `dit_mlx_medium.py`):
+///   - `to_cond_embed.{0,2}.` / `to_global_embed.{0,2}.` /
+///     `to_timestep_embed.{0,2}.` / `transformer.global_cond_embedder.{0,2}.`
+///     → `.{fc1,fc2}.` (top-level 2-layer MLPs).
+///   - per-block `ff.ff.0.proj.` → `ff.proj.`, `ff.ff.2.` → `ff.out.`
+///     (Python's `self.ff = [_GLUWrap(), None, Linear, None]` — the list is
+///     ALSO named `ff`, hence the double `ff.ff.`).
+///   - per-block `to_local_embed.seq.0.` → `to_local_embed.fc1.`,
+///     `to_local_embed.seq.2.` → `to_local_embed.fc2.`.
+pub fn rename_sa3_dit_key(raw: &str) -> Option<String> {
+    if SA3_KNOWN_EXCLUDED_KEYS.contains(&raw) {
+        return None;
+    }
+
+    let renamed = if let Some(rest) = raw.strip_prefix("transformer.layers.") {
+        // rest = "{idx}.{subpath...}"
+        let mut split = rest.splitn(2, '.');
+        let idx = split.next().unwrap_or("");
+        let subpath = split.next().unwrap_or("");
+        let subpath = subpath
+            .replace("ff.ff.0.proj.", "ff.proj.")
+            .replace("ff.ff.2.", "ff.out.")
+            .replace("to_local_embed.seq.0.", "to_local_embed.fc1.")
+            .replace("to_local_embed.seq.2.", "to_local_embed.fc2.");
+        format!("transformer.layers.{idx}.{subpath}")
+    } else {
+        raw.replace("to_cond_embed.0.", "to_cond_embed.fc1.")
+            .replace("to_cond_embed.2.", "to_cond_embed.fc2.")
+            .replace("to_global_embed.0.", "to_global_embed.fc1.")
+            .replace("to_global_embed.2.", "to_global_embed.fc2.")
+            .replace("to_timestep_embed.0.", "to_timestep_embed.fc1.")
+            .replace("to_timestep_embed.2.", "to_timestep_embed.fc2.")
+            .replace(
+                "transformer.global_cond_embedder.0.",
+                "transformer.global_cond_embedder.fc1.",
+            )
+            .replace(
+                "transformer.global_cond_embedder.2.",
+                "transformer.global_cond_embedder.fc2.",
+            )
+    };
+    Some(renamed)
+}
+
+/// Detailed report from [`load_sa3_dit_weights`], for the "did every tensor
+/// actually load" verification the plan requires (not just a bool).
+#[derive(Debug, Clone)]
+pub struct Sa3WeightLoadReport {
+    /// Total keys present in the input checkpoint map.
+    pub checkpoint_keys_total: usize,
+    /// Checkpoint keys that were renamed and assigned to an `Sa3Dit` param.
+    pub checkpoint_keys_consumed: usize,
+    /// Checkpoint keys matched by [`SA3_KNOWN_EXCLUDED_KEYS`] (not part of
+    /// the DiT module — see that constant's doc comment).
+    pub checkpoint_keys_skipped_known: Vec<String>,
+    /// Total `Sa3Dit` leaf parameters (from `ModuleParameters`).
+    pub rust_params_total: usize,
+    /// `Sa3Dit` leaf parameters that received a value (== `rust_params_total`
+    /// whenever this function returns `Ok`, since a mismatch in either
+    /// direction is a hard error — kept as a separate field so callers don't
+    /// have to re-derive it).
+    pub rust_params_filled: usize,
+}
+
+/// Load real SA3-medium DiT weights (already in MLX-format key space — see
+/// the module-level doc comment) into an [`Sa3Dit`](crate::architectures::stable_audio3::Sa3Dit).
+///
+/// Fails closed: if any checkpoint key (other than the 4
+/// [`SA3_KNOWN_EXCLUDED_KEYS`]) doesn't match an `Sa3Dit` parameter after
+/// renaming, OR any `Sa3Dit` parameter doesn't receive a value, this returns
+/// `Err` with the specific mismatched key lists rather than silently
+/// completing a partial load — "a silent partial load is the most dangerous
+/// failure mode here" (it'll still "run" and produce plausible-but-wrong
+/// output) is the plan's own words, and worth taking literally.
+pub fn load_sa3_dit_weights(
+    model: &mut crate::architectures::stable_audio3::Sa3Dit,
+    weights: &HashMap<String, Array>,
+) -> Result<Sa3WeightLoadReport, LoadError> {
+    let checkpoint_keys_total = weights.len();
+    let mut renamed: HashMap<String, Array> = HashMap::with_capacity(weights.len());
+    let mut checkpoint_keys_skipped_known = Vec::new();
+
+    for (raw_key, arr) in weights {
+        // Two-stage rename (see the module doc comment): try the raw-PyTorch
+        // fallback FIRST. `pytorch_to_mlx_sa3_key` returns `None` for any key
+        // that doesn't start with `model.model.` — i.e. every key in an
+        // already-MLX-format checkpoint (`dit_medium_f16.npz` derivatives)
+        // falls straight through unchanged, so this is a strict superset of
+        // the old single-stage behavior. **Wiring bug fixed 2026-08-13**:
+        // `pytorch_to_mlx_sa3_key` existed and was unit-tested in isolation
+        // but was never actually called here — a raw torch checkpoint
+        // (`model.model.*` keys) failed closed with every key "unexpected"
+        // because nothing stripped the prefix. Caught immediately (fails
+        // closed, not a silent partial load) when run15's base-checkpoint
+        // training run tried to load `dit_medium_BASE_f16.safetensors`.
+        let (mlx_key, needs_conv_transpose): (String, bool) =
+            match pytorch_to_mlx_sa3_key(raw_key) {
+                Some((k, t)) => (k, t),
+                None => (raw_key.clone(), false),
+            };
+
+        let Some(new_key) = rename_sa3_dit_key(&mlx_key) else {
+            checkpoint_keys_skipped_known.push(raw_key.clone());
+            continue;
+        };
+
+        // The two 1x1-conv weights are stored as [out, k=1, in] (MLX conv
+        // layout) but `Sa3Dit` treats them as plain `Linear` (kernel_size=1
+        // conv == per-timestep Linear) whose weight must be 2D [out, in]. A
+        // raw PyTorch checkpoint stores the SAME weight as [out, in, k=1]
+        // (`needs_conv_transpose`, from `pytorch_to_mlx_sa3_key`) — transpose
+        // to MLX's [out, k, in] layout first so the squeeze below is
+        // identical for both checkpoint formats.
+        let value = if mlx_key == "preprocess_conv.weight" || mlx_key == "postprocess_conv.weight"
+        {
+            let arr = if needs_conv_transpose { arr.transpose_axes(&[0, 2, 1]) } else { arr.clone() };
+            let shape = arr.shape();
+            if shape.len() != 3 || shape[1] != 1 {
+                return Err(LoadError::ShapeMismatch {
+                    key: raw_key.clone(),
+                    expected: vec![shape.first().copied().unwrap_or(0), 1, shape.get(2).copied().unwrap_or(0)],
+                    actual: shape.to_vec(),
+                });
+            }
+            arr.reshape(&[shape[0], shape[2]])
+        } else {
+            arr.clone()
+        };
+
+        renamed.insert(new_key, value);
+    }
+
+    let checkpoint_keys_consumed = renamed.len();
+
+    // Completeness check BEFORE assignment, in both directions.
+    let expected_leaf_names: HashSet<String> =
+        model.flatten_params_mut().keys().cloned().collect();
+    let renamed_key_set: HashSet<String> = renamed.keys().cloned().collect();
+
+    let missing_in_checkpoint: Vec<String> = expected_leaf_names
+        .difference(&renamed_key_set)
+        .cloned()
+        .collect();
+    let unexpected_in_checkpoint: Vec<String> = renamed_key_set
+        .difference(&expected_leaf_names)
+        .cloned()
+        .collect();
+
+    if !missing_in_checkpoint.is_empty() || !unexpected_in_checkpoint.is_empty() {
+        let mut missing_sorted = missing_in_checkpoint.clone();
+        missing_sorted.sort();
+        let mut unexpected_sorted = unexpected_in_checkpoint.clone();
+        unexpected_sorted.sort();
+        return Err(LoadError::SafeTensors(format!(
+            "SA3 DiT weight load incomplete: {} Sa3Dit param(s) with no matching \
+             checkpoint key after rename (first 10: {:?}); {} checkpoint key(s) \
+             (after rename) with no matching Sa3Dit param (first 10: {:?})",
+            missing_sorted.len(),
+            missing_sorted.iter().take(10).collect::<Vec<_>>(),
+            unexpected_sorted.len(),
+            unexpected_sorted.iter().take(10).collect::<Vec<_>>(),
+        )));
+    }
+
+    let rust_params_total = expected_leaf_names.len();
+
+    assign_loaded_weights(model, renamed);
+    eval_loaded_parameters(model)?;
+
+    Ok(Sa3WeightLoadReport {
+        checkpoint_keys_total,
+        checkpoint_keys_consumed,
+        checkpoint_keys_skipped_known,
+        rust_params_total,
+        rust_params_filled: rust_params_total,
+    })
+}
+
+/// **Fallback / untested path** (see the module-level doc comment above):
+/// convert a raw PyTorch `stable-audio-3-medium` safetensors key (e.g.
+/// `model.model.transformer.layers.0.self_attn.to_qkv.weight`) into the same
+/// MLX-format key space [`rename_sa3_dit_key`] expects, mirroring
+/// `dit_mlx_medium.py::convert_weights` exactly:
+///   - strip the `model.model.` prefix (returns `None` if absent — i.e. this
+///     is not a raw-checkpoint key at all).
+///   - `.gamma` suffix (RMSNorm) → `.weight`.
+///   - `preprocess_conv.weight` / `postprocess_conv.weight`: PyTorch layout
+///     is `[out, in, k]`; MLX layout is `[out, k, in]`. This function
+///     returns `needs_conv_transpose=true` for these two keys — the caller
+///     must call `.transpose_axes(&[0, 2, 1])` on the tensor itself (this
+///     function only renames strings, it doesn't touch tensor data).
+///   - `.to_local_embed.0.` / `.to_local_embed.2.` →
+///     `.to_local_embed.seq.0.` / `.to_local_embed.seq.2.`.
+///
+/// Returns `(mlx_format_key, needs_conv_transpose)`.
+pub fn pytorch_to_mlx_sa3_key(raw: &str) -> Option<(String, bool)> {
+    const PREFIX: &str = "model.model.";
+    let sk = raw.strip_prefix(PREFIX)?;
+
+    if sk == "preprocess_conv.weight" || sk == "postprocess_conv.weight" {
+        return Some((sk.to_string(), true));
+    }
+
+    if let Some(base) = sk.strip_suffix(".gamma") {
+        return Some((format!("{base}.weight"), false));
+    }
+
+    let sk = sk
+        .replace(".to_local_embed.0.", ".to_local_embed.seq.0.")
+        .replace(".to_local_embed.2.", ".to_local_embed.seq.2.");
+    Some((sk, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1864,5 +2145,475 @@ mod tests {
         assert_eq!(restored.shape(), &[2, 64]);
         assert!(!loaded.contains_key("linear.weight.scales"));
         assert!(!loaded.contains_key("linear.weight.biases"));
+    }
+
+    // ── SA3 DiT weight loading (Phase 1) ────────────────────────────────────
+
+    #[test]
+    fn rename_sa3_dit_key_excludes_the_4_known_non_dit_keys() {
+        for k in SA3_KNOWN_EXCLUDED_KEYS {
+            assert_eq!(rename_sa3_dit_key(k), None, "expected {k} to be excluded");
+        }
+    }
+
+    #[test]
+    fn rename_sa3_dit_key_passes_through_already_matching_keys() {
+        // Most keys need zero rename — field names were chosen to mirror
+        // the checkpoint directly.
+        for k in [
+            "preprocess_conv.weight",
+            "postprocess_conv.weight",
+            "transformer.project_in.weight",
+            "transformer.project_out.weight",
+            "transformer.memory_tokens",
+            "transformer.layers.0.pre_norm.weight",
+            "transformer.layers.0.self_attn.to_qkv.weight",
+            "transformer.layers.0.self_attn.q_norm.weight",
+            "transformer.layers.0.cross_attend_norm.weight",
+            "transformer.layers.0.cross_attn.to_kv.weight",
+            "transformer.layers.0.ff_norm.weight",
+            "transformer.layers.23.to_scale_shift_gate",
+        ] {
+            assert_eq!(rename_sa3_dit_key(k).as_deref(), Some(k));
+        }
+    }
+
+    #[test]
+    fn rename_sa3_dit_key_renames_top_level_mlps() {
+        assert_eq!(
+            rename_sa3_dit_key("to_cond_embed.0.weight").as_deref(),
+            Some("to_cond_embed.fc1.weight")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("to_cond_embed.2.weight").as_deref(),
+            Some("to_cond_embed.fc2.weight")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("to_global_embed.0.weight").as_deref(),
+            Some("to_global_embed.fc1.weight")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("to_timestep_embed.0.bias").as_deref(),
+            Some("to_timestep_embed.fc1.bias")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("to_timestep_embed.2.weight").as_deref(),
+            Some("to_timestep_embed.fc2.weight")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("transformer.global_cond_embedder.0.bias").as_deref(),
+            Some("transformer.global_cond_embedder.fc1.bias")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("transformer.global_cond_embedder.2.weight").as_deref(),
+            Some("transformer.global_cond_embedder.fc2.weight")
+        );
+    }
+
+    #[test]
+    fn rename_sa3_dit_key_renames_per_block_ff_and_local_embed() {
+        assert_eq!(
+            rename_sa3_dit_key("transformer.layers.5.ff.ff.0.proj.weight").as_deref(),
+            Some("transformer.layers.5.ff.proj.weight")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("transformer.layers.5.ff.ff.0.proj.bias").as_deref(),
+            Some("transformer.layers.5.ff.proj.bias")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("transformer.layers.5.ff.ff.2.weight").as_deref(),
+            Some("transformer.layers.5.ff.out.weight")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("transformer.layers.5.ff.ff.2.bias").as_deref(),
+            Some("transformer.layers.5.ff.out.bias")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("transformer.layers.5.to_local_embed.seq.0.weight").as_deref(),
+            Some("transformer.layers.5.to_local_embed.fc1.weight")
+        );
+        assert_eq!(
+            rename_sa3_dit_key("transformer.layers.5.to_local_embed.seq.2.bias").as_deref(),
+            Some("transformer.layers.5.to_local_embed.fc2.bias")
+        );
+    }
+
+    #[test]
+    fn pytorch_to_mlx_sa3_key_handles_documented_rename_rules() {
+        // Prefix strip.
+        assert_eq!(pytorch_to_mlx_sa3_key("not_prefixed.weight"), None);
+
+        // .gamma -> .weight (RMSNorm).
+        assert_eq!(
+            pytorch_to_mlx_sa3_key("model.model.transformer.layers.0.pre_norm.gamma"),
+            Some((
+                "transformer.layers.0.pre_norm.weight".to_string(),
+                false
+            ))
+        );
+        assert_eq!(
+            pytorch_to_mlx_sa3_key(
+                "model.model.transformer.layers.3.self_attn.q_norm.gamma"
+            ),
+            Some((
+                "transformer.layers.3.self_attn.q_norm.weight".to_string(),
+                false
+            ))
+        );
+
+        // Conv weights: rename passes through unchanged, transpose flag set.
+        assert_eq!(
+            pytorch_to_mlx_sa3_key("model.model.preprocess_conv.weight"),
+            Some(("preprocess_conv.weight".to_string(), true))
+        );
+        assert_eq!(
+            pytorch_to_mlx_sa3_key("model.model.postprocess_conv.weight"),
+            Some(("postprocess_conv.weight".to_string(), true))
+        );
+
+        // to_local_embed.{0,2} -> to_local_embed.seq.{0,2}.
+        assert_eq!(
+            pytorch_to_mlx_sa3_key(
+                "model.model.transformer.layers.7.to_local_embed.0.weight"
+            ),
+            Some((
+                "transformer.layers.7.to_local_embed.seq.0.weight".to_string(),
+                false
+            ))
+        );
+        assert_eq!(
+            pytorch_to_mlx_sa3_key(
+                "model.model.transformer.layers.7.to_local_embed.2.bias"
+            ),
+            Some((
+                "transformer.layers.7.to_local_embed.seq.2.bias".to_string(),
+                false
+            ))
+        );
+
+        // Plain pass-through (e.g. an already-fine Linear weight).
+        assert_eq!(
+            pytorch_to_mlx_sa3_key("model.model.transformer.layers.0.self_attn.to_qkv.weight"),
+            Some((
+                "transformer.layers.0.self_attn.to_qkv.weight".to_string(),
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn pytorch_to_mlx_sa3_key_output_feeds_rename_sa3_dit_key_cleanly() {
+        // The two-stage pipeline (raw PyTorch key -> pytorch_to_mlx_sa3_key
+        // -> MLX-format key -> rename_sa3_dit_key -> Rust param path) must
+        // compose without either stage rejecting the other's output.
+        let raw = "model.model.transformer.layers.2.ff.ff.0.proj.weight";
+        let (mlx_key, needs_transpose) = pytorch_to_mlx_sa3_key(raw).expect("stage 1");
+        assert!(!needs_transpose);
+        let rust_path = rename_sa3_dit_key(&mlx_key).expect("stage 2");
+        assert_eq!(rust_path, "transformer.layers.2.ff.proj.weight");
+    }
+
+    /// Build a small (structurally-real, numerically-fake) SA3 DiT weight
+    /// map covering every key a real `dit_medium_f16.npz` has, so
+    /// `load_sa3_dit_weights`'s completeness bookkeeping (521 consumed / 4
+    /// known-excluded / 0 unmatched in either direction) can be verified
+    /// WITHOUT the ~2.9GB real checkpoint. Real-weight parity (numerical
+    /// correctness, not just completeness) is covered separately by the
+    /// `SA3_DIT_WEIGHTS`/`SA3_DIT_FIXTURES`-gated tests in
+    /// `architectures::stable_audio3::tests`.
+    fn synthetic_full_sa3_checkpoint() -> HashMap<String, Array> {
+        use crate::architectures::stable_audio3 as sa3;
+
+        let mut wd = HashMap::new();
+        let lin = |out: i32, r#in: i32| Array::from_slice(&vec![0.0f32; (out * r#in) as usize], &[out, r#in]);
+        let vec1 = |n: i32| Array::from_slice(&vec![0.0f32; n as usize], &[n]);
+
+        wd.insert(
+            "preprocess_conv.weight".to_string(),
+            Array::from_slice(
+                &vec![0.0f32; (sa3::IO_CHANNELS * sa3::IO_CHANNELS) as usize],
+                &[sa3::IO_CHANNELS, 1, sa3::IO_CHANNELS],
+            ),
+        );
+        wd.insert(
+            "postprocess_conv.weight".to_string(),
+            Array::from_slice(
+                &vec![0.0f32; (sa3::IO_CHANNELS * sa3::IO_CHANNELS) as usize],
+                &[sa3::IO_CHANNELS, 1, sa3::IO_CHANNELS],
+            ),
+        );
+        for (name, in_dim) in [("to_cond_embed", sa3::COND_TOKEN_DIM), ("to_global_embed", sa3::GLOBAL_COND_DIM)] {
+            wd.insert(format!("{name}.0.weight"), lin(sa3::EMBED_DIM, in_dim));
+            wd.insert(format!("{name}.2.weight"), lin(sa3::EMBED_DIM, sa3::EMBED_DIM));
+        }
+        wd.insert(
+            "to_timestep_embed.0.weight".to_string(),
+            lin(sa3::EMBED_DIM, sa3::TIMESTEP_FEAT_DIM),
+        );
+        wd.insert("to_timestep_embed.0.bias".to_string(), vec1(sa3::EMBED_DIM));
+        wd.insert(
+            "to_timestep_embed.2.weight".to_string(),
+            lin(sa3::EMBED_DIM, sa3::EMBED_DIM),
+        );
+        wd.insert("to_timestep_embed.2.bias".to_string(), vec1(sa3::EMBED_DIM));
+
+        wd.insert(
+            "transformer.project_in.weight".to_string(),
+            lin(sa3::EMBED_DIM, sa3::IO_CHANNELS),
+        );
+        wd.insert(
+            "transformer.project_out.weight".to_string(),
+            lin(sa3::IO_CHANNELS, sa3::EMBED_DIM),
+        );
+        wd.insert(
+            "transformer.memory_tokens".to_string(),
+            Array::from_slice(
+                &vec![0.0f32; (sa3::NUM_MEMORY_TOKENS * sa3::EMBED_DIM) as usize],
+                &[sa3::NUM_MEMORY_TOKENS, sa3::EMBED_DIM],
+            ),
+        );
+        wd.insert(
+            "transformer.global_cond_embedder.0.weight".to_string(),
+            lin(sa3::EMBED_DIM, sa3::EMBED_DIM),
+        );
+        wd.insert(
+            "transformer.global_cond_embedder.0.bias".to_string(),
+            vec1(sa3::EMBED_DIM),
+        );
+        wd.insert(
+            "transformer.global_cond_embedder.2.weight".to_string(),
+            lin(6 * sa3::EMBED_DIM, sa3::EMBED_DIM),
+        );
+        wd.insert(
+            "transformer.global_cond_embedder.2.bias".to_string(),
+            vec1(6 * sa3::EMBED_DIM),
+        );
+
+        for i in 0..sa3::DEPTH {
+            let p = format!("transformer.layers.{i}");
+            wd.insert(format!("{p}.pre_norm.weight"), vec1(sa3::EMBED_DIM));
+            wd.insert(
+                format!("{p}.self_attn.to_qkv.weight"),
+                lin(5 * sa3::EMBED_DIM, sa3::EMBED_DIM),
+            );
+            wd.insert(
+                format!("{p}.self_attn.to_out.weight"),
+                lin(sa3::EMBED_DIM, sa3::EMBED_DIM),
+            );
+            wd.insert(format!("{p}.self_attn.q_norm.weight"), vec1(sa3::HEAD_DIM));
+            wd.insert(format!("{p}.self_attn.k_norm.weight"), vec1(sa3::HEAD_DIM));
+
+            wd.insert(format!("{p}.cross_attend_norm.weight"), vec1(sa3::EMBED_DIM));
+            wd.insert(
+                format!("{p}.cross_attn.to_q.weight"),
+                lin(2 * sa3::EMBED_DIM, sa3::EMBED_DIM),
+            );
+            wd.insert(
+                format!("{p}.cross_attn.to_kv.weight"),
+                lin(3 * sa3::EMBED_DIM, sa3::EMBED_DIM),
+            );
+            wd.insert(
+                format!("{p}.cross_attn.to_out.weight"),
+                lin(sa3::EMBED_DIM, sa3::EMBED_DIM),
+            );
+            wd.insert(format!("{p}.cross_attn.q_norm.weight"), vec1(sa3::HEAD_DIM));
+            wd.insert(format!("{p}.cross_attn.k_norm.weight"), vec1(sa3::HEAD_DIM));
+
+            wd.insert(format!("{p}.ff_norm.weight"), vec1(sa3::EMBED_DIM));
+            wd.insert(
+                format!("{p}.ff.ff.0.proj.weight"),
+                lin(2 * sa3::FF_INNER, sa3::EMBED_DIM),
+            );
+            wd.insert(format!("{p}.ff.ff.0.proj.bias"), vec1(2 * sa3::FF_INNER));
+            wd.insert(
+                format!("{p}.ff.ff.2.weight"),
+                lin(sa3::EMBED_DIM, sa3::FF_INNER),
+            );
+            wd.insert(format!("{p}.ff.ff.2.bias"), vec1(sa3::EMBED_DIM));
+
+            wd.insert(format!("{p}.to_scale_shift_gate"), vec1(6 * sa3::EMBED_DIM));
+
+            wd.insert(
+                format!("{p}.to_local_embed.seq.0.weight"),
+                lin(sa3::EMBED_DIM, sa3::LOCAL_ADD_COND_DIM),
+            );
+            wd.insert(format!("{p}.to_local_embed.seq.0.bias"), vec1(sa3::EMBED_DIM));
+            wd.insert(
+                format!("{p}.to_local_embed.seq.2.weight"),
+                lin(sa3::EMBED_DIM, sa3::EMBED_DIM),
+            );
+            wd.insert(format!("{p}.to_local_embed.seq.2.bias"), vec1(sa3::EMBED_DIM));
+        }
+
+        // The 4 known-excluded keys, present in the real checkpoint too.
+        wd.insert("cond.padding_embedding".to_string(), vec1(sa3::GLOBAL_COND_DIM));
+        wd.insert(
+            "cond.seconds_total_bias".to_string(),
+            vec1(sa3::GLOBAL_COND_DIM),
+        );
+        wd.insert(
+            "cond.seconds_total_weight".to_string(),
+            lin(sa3::GLOBAL_COND_DIM, sa3::IO_CHANNELS),
+        );
+        wd.insert(
+            "transformer.rotary_pos_emb.inv_freq".to_string(),
+            vec1(16),
+        );
+
+        wd
+    }
+
+    #[test]
+    fn load_sa3_dit_weights_consumes_all_521_and_skips_exactly_4_known() {
+        use crate::architectures::stable_audio3::Sa3Dit;
+
+        let checkpoint = synthetic_full_sa3_checkpoint();
+        assert_eq!(checkpoint.len(), 521 + 4, "synthetic fixture must cover every real key");
+
+        let mut model = Sa3Dit::new().expect("build model");
+        let report = load_sa3_dit_weights(&mut model, &checkpoint).expect("load succeeds");
+
+        assert_eq!(report.checkpoint_keys_total, 525);
+        assert_eq!(report.checkpoint_keys_consumed, 521);
+        assert_eq!(report.checkpoint_keys_skipped_known.len(), 4);
+        let mut skipped = report.checkpoint_keys_skipped_known.clone();
+        skipped.sort();
+        let mut expected_skipped: Vec<String> =
+            SA3_KNOWN_EXCLUDED_KEYS.iter().map(|s| s.to_string()).collect();
+        expected_skipped.sort();
+        assert_eq!(skipped, expected_skipped);
+        assert_eq!(report.rust_params_total, 521);
+        assert_eq!(report.rust_params_filled, 521);
+    }
+
+    #[test]
+    fn load_sa3_dit_weights_fails_closed_on_missing_key() {
+        use crate::architectures::stable_audio3::Sa3Dit;
+
+        let mut checkpoint = synthetic_full_sa3_checkpoint();
+        checkpoint.remove("transformer.layers.0.self_attn.to_qkv.weight");
+
+        let mut model = Sa3Dit::new().expect("build model");
+        let err = load_sa3_dit_weights(&mut model, &checkpoint)
+            .expect_err("a missing real key must be a hard error, not a silent skip");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Sa3Dit param(s) with no matching checkpoint key"),
+            "unexpected error message: {msg}"
+        );
+    }
+
+    #[test]
+    fn load_sa3_dit_weights_fails_closed_on_unexpected_key() {
+        use crate::architectures::stable_audio3::Sa3Dit;
+
+        let mut checkpoint = synthetic_full_sa3_checkpoint();
+        checkpoint.insert(
+            "transformer.layers.0.some_new_unknown_field.weight".to_string(),
+            Array::from_slice(&[0.0f32], &[1]),
+        );
+
+        let mut model = Sa3Dit::new().expect("build model");
+        let err = load_sa3_dit_weights(&mut model, &checkpoint)
+            .expect_err("an unrecognized key must be a hard error, not a silent skip");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("checkpoint key(s) (after rename) with no matching Sa3Dit param"),
+            "unexpected error message: {msg}"
+        );
+    }
+
+    /// Regression test for a REAL wiring bug found 2026-08-13: `pytorch_to_mlx_sa3_key`
+    /// existed, was correctly implemented, and was unit-tested in isolation
+    /// (`pytorch_to_mlx_sa3_key_handles_documented_rename_rules` /
+    /// `..._output_feeds_rename_sa3_dit_key_cleanly` above) — but
+    /// `load_sa3_dit_weights` never actually CALLED it, so a raw PyTorch
+    /// checkpoint (`model.model.*` keys) failed closed with every key
+    /// "unexpected" (nothing stripped the prefix). Caught for real when
+    /// pmetal's `train-audio` tried to load a genuine base-checkpoint
+    /// safetensors (`dit_medium_BASE_f16.safetensors`, streamed via HTTP
+    /// range requests straight from `stabilityai/stable-audio-3-medium-base`,
+    /// original torch key names, `scripts/sa3_spike/stream_base_dit.py`) —
+    /// exactly the "vacuous verification" failure mode this repo's own
+    /// CLAUDE.md warns about: isolated unit tests of a string transform can
+    /// pass forever while the function they test is never actually called.
+    ///
+    /// This test builds a full synthetic checkpoint in genuine PyTorch key
+    /// space (not just a couple of hand-picked keys) — every real key gets
+    /// the `model.model.` prefix, and the two 1x1-conv weights are
+    /// transposed to PyTorch's `[out, in, k]` layout (the fixture's base
+    /// values are already MLX `[out, k, in]`, so this test transposes them
+    /// to PyTorch layout on the way in, then asserts `load_sa3_dit_weights`
+    /// transposes them straight back and the actual DATA — not just the
+    /// shape — survives the round trip). The 3 `cond.*` keys are dropped:
+    /// they live under `conditioner.*` in a real torch state dict, never
+    /// under `model.model.`, so `stream_base_dit.py`'s own `PREFIX = "model."`
+    /// filter never fetches them — a faithful PyTorch-format fixture
+    /// shouldn't include them either.
+    #[test]
+    fn load_sa3_dit_weights_handles_a_raw_pytorch_checkpoint_via_the_fallback_rename() {
+        use crate::architectures::stable_audio3::Sa3Dit;
+
+        let mlx_checkpoint = synthetic_full_sa3_checkpoint();
+
+        // Distinctive, position-identifiable values for the preprocess conv
+        // weight so the transpose round-trip is checked on DATA, not just
+        // shape (a transpose bug that merely permutes axes without moving
+        // the right elements would still pass a shape-only assertion).
+        let io = crate::architectures::stable_audio3::IO_CHANNELS;
+        let mut distinctive = vec![0.0f32; (io * io) as usize];
+        for (i, v) in distinctive.iter_mut().enumerate() {
+            *v = i as f32;
+        }
+        let mlx_preprocess_conv = Array::from_slice(&distinctive, &[io, 1, io]);
+
+        let mut torch_checkpoint: HashMap<String, Array> = HashMap::new();
+        for (key, arr) in &mlx_checkpoint {
+            // The 3 `cond.*` conditioner keys have no `model.model.`-prefixed
+            // equivalent in a real torch state dict (they're under
+            // `conditioner.*`) — a faithful checkpoint just doesn't have them.
+            if SA3_KNOWN_EXCLUDED_KEYS.contains(&key.as_str()) && key.starts_with("cond.") {
+                continue;
+            }
+            let torch_key = format!("model.model.{key}");
+            let value = if key == "preprocess_conv.weight" {
+                mlx_preprocess_conv.transpose_axes(&[0, 2, 1]) // MLX[out,1,in] -> torch[out,in,1]
+            } else if key == "postprocess_conv.weight" {
+                arr.transpose_axes(&[0, 2, 1])
+            } else {
+                arr.clone()
+            };
+            torch_checkpoint.insert(torch_key, value);
+        }
+        // 521 real DiT params + `transformer.rotary_pos_emb.inv_freq` (the
+        // only excluded key that survives the `cond.*` filter above).
+        assert_eq!(torch_checkpoint.len(), 522);
+
+        let mut model = Sa3Dit::new().expect("build model");
+        let report = load_sa3_dit_weights(&mut model, &torch_checkpoint)
+            .expect("a raw PyTorch checkpoint must load via the pytorch_to_mlx_sa3_key fallback");
+
+        assert_eq!(report.checkpoint_keys_total, 522);
+        assert_eq!(report.checkpoint_keys_consumed, 521);
+        assert_eq!(
+            report.checkpoint_keys_skipped_known,
+            vec!["model.model.transformer.rotary_pos_emb.inv_freq".to_string()]
+        );
+        assert_eq!(report.rust_params_total, 521);
+        assert_eq!(report.rust_params_filled, 521);
+
+        // Data round-trip: after load, the model's actual preprocess_conv
+        // weight (now 2D [out,in], per Sa3Dit's Linear-shaped param) must
+        // equal the ORIGINAL distinctive MLX-layout values, squeezed —
+        // proving the torch->MLX transpose the loader applied is a true
+        // inverse of the MLX->torch transpose this test applied to build
+        // the fixture, not merely shape-compatible.
+        let mut params = model.flatten_params_mut();
+        let loaded = params
+            .remove("preprocess_conv.weight")
+            .expect("preprocess_conv.weight must be present after load");
+        loaded.eval();
+        let got: &[f32] = loaded.as_slice::<f32>();
+        assert_eq!(got, distinctive.as_slice());
     }
 }

@@ -36,6 +36,43 @@ void mlx_inline_random_randint(mlx_inline_array* dst, int low, int high, const i
         low, high, {shape, shape + ndim}, dtype_from_int(dtype))));
 }
 
+// Explicit-key split: mirrors `mlx::core::random::KeySequence::next()`'s own
+// `split(key_)` call exactly, but returns BOTH halves to the caller instead
+// of retaining one in a hidden global singleton — the caller decides which
+// half becomes its new running state (mirrors `key_ = out.first`) and which
+// is used for the immediate draw (mirrors `return out.second`). See
+// `pmetal_trainer::audio_diffusion`'s `noise_key`/`draw_noise` for the exact
+// Rust-side mirroring, and its doc comment for why the two draws must not be
+// swapped.
+void mlx_inline_random_split(mlx_inline_array* dst_a, mlx_inline_array* dst_b, const mlx_inline_array* key) {
+    // Multi-output: manual try/catch with sentinel-zero on failure (matches
+    // mlx_inline_svd's established pattern for >1 dst pointer).
+    try {
+        auto result = mlx::core::random::split(as_arr(key));
+        new (dst_a->buf) array(result.first);
+        new (dst_b->buf) array(result.second);
+        pmetal_bridge_clear_error_internal();
+    } catch (const std::exception& e) {
+        pmetal_bridge_set_last_error("random_split", e.what());
+        new (dst_a->buf) array(0.0f);
+        new (dst_b->buf) array(0.0f);
+    } catch (...) {
+        pmetal_bridge_set_last_error("random_split", "unknown C++ exception");
+        new (dst_a->buf) array(0.0f);
+        new (dst_b->buf) array(0.0f);
+    }
+}
+
+// Explicit-key normal sampler: identical math to `mlx_inline_random_normal`
+// but takes the PRNG key as an explicit argument instead of drawing it from
+// MLX's hidden global default `KeySequence` — see `mlx_inline_random_split`'s
+// doc comment for why this pairing exists.
+void mlx_inline_random_normal_with_key(mlx_inline_array* dst, const int* shape, int ndim, int dtype, const mlx_inline_array* key) {
+    BRIDGE_TRY_DST("random_normal_with_key", dst,
+        new (dst->buf) array(mlx::core::random::normal(
+        {shape, shape + ndim}, dtype_from_int(dtype), std::nullopt, std::nullopt, as_arr(key))));
+}
+
 // ── Training ops: math ───────────────────────────────────────────────────────
 
 void mlx_inline_mean_axis(mlx_inline_array* dst, const mlx_inline_array* a, int axis, bool keepdims) {

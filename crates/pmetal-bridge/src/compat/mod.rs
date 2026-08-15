@@ -454,6 +454,49 @@ pub mod random {
         Array::random_uniform(shape, Dtype::Float32.as_i32())
     }
 
+    // ── Explicit-key (checkpointable) variants ──────────────────────────
+    //
+    // `seed`/`normal`/`uniform` above all draw from MLX's hidden global
+    // default `KeySequence` singleton, which has no public getter — its
+    // current state can never be read back out, only reset via `seed()`.
+    // That makes it impossible to checkpoint/restore mid-stream. The
+    // functions below let a caller own an explicit key `Array` (itself just
+    // a `[2]` uint32 tensor, trivially saveable alongside any other
+    // checkpoint tensor) and manage its own PRNG sequence, never touching
+    // the hidden singleton. See `pmetal_trainer::audio_diffusion`'s
+    // faithful-resume noise-key handling for the real use.
+
+    /// Build an initial PRNG key from a `u64` seed — mirrors
+    /// `mlx::core::random::key(seed)` exactly (`k1 = seed >> 32`,
+    /// `k2 = seed as u32`, `array({k1, k2})`, dtype uint32) but is
+    /// implemented purely on the Rust side via `Array::from_slice::<u32>`
+    /// (no new FFI needed for construction — only `split`/`normal_with_key`
+    /// below need bridge support, since MLX has no public single-array
+    /// "build a key" entry point besides the seed-taking one this
+    /// reproduces).
+    pub fn key_from_seed(seed: u64) -> Array {
+        let k1 = (seed >> 32) as u32;
+        let k2 = seed as u32;
+        Array::from_slice(&[k1, k2], &[2])
+    }
+
+    /// Split `key` into `(next_state, draw)` — mirrors
+    /// `mlx::core::random::KeySequence::next()`'s own `split(key_)` call:
+    /// the caller retains `next_state` as its new running key (matches
+    /// `key_ = out.first`) and uses `draw` for the immediate random call
+    /// (matches `return out.second`). Do not swap the two — see
+    /// `mlx_inline_random_split`'s C++ doc comment.
+    pub fn split(key: &Array) -> (Array, Array) {
+        Array::random_split(key)
+    }
+
+    /// Explicit-key counterpart to [`normal`] — draws from the standard
+    /// normal distribution using `key` directly rather than MLX's hidden
+    /// global default `KeySequence`.
+    pub fn normal_with_key(shape: &[i32], dtype: Dtype, key: &Array) -> Array {
+        Array::random_normal_with_key(shape, dtype.as_i32(), key)
+    }
+
     /// Sample from a categorical distribution.
     ///
     /// `logits`: unnormalized log-probabilities of shape `[..., num_classes]`.

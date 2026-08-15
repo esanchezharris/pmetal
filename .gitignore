@@ -89,3 +89,6 @@ crates/pmetal-gui/build/
 .mcp.json
 
 *.gputrace
+# SA3 local training data artifacts (regenerable via precompute.py)
+scripts/sa3_precompute/out/
+scripts/sa3_precompute/diff_official/out_*

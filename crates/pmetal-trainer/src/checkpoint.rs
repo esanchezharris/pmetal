@@ -103,6 +103,37 @@ pub struct CheckpointMetadata {
     pub seed: u64,
     /// Timestamp (ISO 8601).
     pub timestamp: String,
+
+    // ── Faithful (bit-exact) resume state — SA3 audio-diffusion only ──────
+    //
+    // See `pmetal_trainer::audio_diffusion::rng_state`'s module doc comment
+    // for the full design. All four fields are `#[serde(default)]` so every
+    // OTHER checkpoint type (LLM SFT, pretrain, ...) and any SA3 checkpoint
+    // written before this feature existed keep deserializing unchanged —
+    // absence just means "resume falls back to a fresh RNG start," not a
+    // parse error.
+    /// Hex-encoded `chacha20::SerializedRngState` (49 bytes) for
+    /// `AudioDiffusionTrainer`'s CPU-side timestep-sampling RNG.
+    #[serde(default)]
+    pub trainer_rng_state_hex: Option<String>,
+    /// Hex-encoded `chacha20::SerializedRngState` (49 bytes) for
+    /// `Sa3DataLoader`'s epoch-shuffle RNG.
+    #[serde(default)]
+    pub dataloader_rng_state_hex: Option<String>,
+    /// Hex-encoded MLX PRNG key (8 bytes: two little-endian uint32 words)
+    /// for the explicit noise-draw key sequence — see
+    /// `pmetal_bridge::compat::random::{key_from_seed,split,normal_with_key}`.
+    #[serde(default)]
+    pub mlx_noise_key_hex: Option<String>,
+    /// The in-progress epoch's shuffled batch order (sample IDs), as
+    /// captured by `Sa3DataLoader::current_epoch_snapshot`. Empty when no
+    /// epoch was in progress (a fresh loader) or for non-SA3 checkpoints.
+    #[serde(default)]
+    pub epoch_batch_ids: Vec<Vec<String>>,
+    /// How many of `epoch_batch_ids`'s groups had already been consumed at
+    /// save time.
+    #[serde(default)]
+    pub epoch_batch_position: usize,
 }
 
 impl CheckpointMetadata {
@@ -118,12 +149,38 @@ impl CheckpointMetadata {
             training_config: None,
             seed: 42,
             timestamp: chrono_timestamp(),
+            trainer_rng_state_hex: None,
+            dataloader_rng_state_hex: None,
+            mlx_noise_key_hex: None,
+            epoch_batch_ids: Vec::new(),
+            epoch_batch_position: 0,
         }
     }
 
     /// Set the best validation loss.
     pub fn with_best_val_loss(mut self, loss: f64) -> Self {
         self.best_val_loss = Some(loss);
+        self
+    }
+
+    /// Attach faithful-resume RNG state for an SA3 audio-diffusion
+    /// checkpoint — see the `trainer_rng_state_hex` field group's doc
+    /// comment and `pmetal_trainer::audio_diffusion::rng_state`'s module
+    /// doc comment for the full design.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_audio_rng_state(
+        mut self,
+        trainer_rng_state_hex: String,
+        dataloader_rng_state_hex: String,
+        mlx_noise_key_hex: String,
+        epoch_batch_ids: Vec<Vec<String>>,
+        epoch_batch_position: usize,
+    ) -> Self {
+        self.trainer_rng_state_hex = Some(trainer_rng_state_hex);
+        self.dataloader_rng_state_hex = Some(dataloader_rng_state_hex);
+        self.mlx_noise_key_hex = Some(mlx_noise_key_hex);
+        self.epoch_batch_ids = epoch_batch_ids;
+        self.epoch_batch_position = epoch_batch_position;
         self
     }
 
@@ -153,6 +210,123 @@ fn chrono_timestamp() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     format!("{}", duration.as_secs())
+}
+
+// ---------------------------------------------------------------------------
+// AdamW optimizer moment (m, v) persistence — faithful resume
+// ---------------------------------------------------------------------------
+//
+// See `pmetal_trainer::audio_diffusion::rng_state`'s module doc comment for
+// why plain-weights-only checkpointing (the scope every OTHER `save_checkpoint`
+// call in this codebase uses) isn't enough for a bit-exact SA3 resume: the
+// AdamW moments are as much a part of "where training is" as the weights
+// themselves, and a warm-restart (zeroed moments) measurably changed the
+// resulting adapter (run2/run3 landed at ~half the cloud baseline's
+// delta-Frobenius norm at equal step count).
+
+/// Reserved key for the AdamW step counter (bias-correction exponent) inside
+/// `optimizer_state.safetensors`. Never collides with a real parameter name
+/// — every real LoRA/DoRA parameter key comes from `flatten_params()`'s
+/// dotted module paths (e.g. `blocks.0.self_attn.to_qkv.lora_a`), none of
+/// which start with `__`.
+const ADAMW_STEP_COUNT_KEY: &str = "__adamw_step_count";
+/// Suffix appended to a parameter's key for its AdamW first-moment (`m`)
+/// tensor. Appended, never stripped-and-reparsed against the ORIGINAL key
+/// (which may itself contain dots) — `load_adamw_moments` splits off this
+/// exact suffix from the END of each stored key, which is unambiguous
+/// because every key in this file was written by `save_adamw_moments` with
+/// exactly one of these two suffixes.
+const ADAMW_M_SUFFIX: &str = ".__adamw_m";
+/// Suffix for the AdamW second-moment (`v`) tensor — see `ADAMW_M_SUFFIX`.
+const ADAMW_V_SUFFIX: &str = ".__adamw_v";
+
+/// Save AdamW optimizer moment state (`m`, `v` per trainable parameter) plus
+/// its bias-correction step counter to `optimizer_state.safetensors` in
+/// `step_dir` — a sibling of that same directory's `lora_weights.safetensors`.
+pub fn save_adamw_moments(
+    step_dir: &Path,
+    state: &pmetal_bridge::compat::optimizers::State<(Array, Array)>,
+    step_count: u64,
+) -> Result<()> {
+    fs::create_dir_all(step_dir).map_err(|e| {
+        SftError::Io(std::io::Error::new(
+            e.kind(),
+            format!("Failed to create directory: {e}"),
+        ))
+    })?;
+
+    let mut entries: Vec<(String, Array)> = Vec::with_capacity(state.len() * 2 + 1);
+    for (key, (m, v)) in state {
+        entries.push((format!("{key}{ADAMW_M_SUFFIX}"), m.clone()));
+        entries.push((format!("{key}{ADAMW_V_SUFFIX}"), v.clone()));
+    }
+    // Step count as a tiny [2] uint32 tensor (high, low 32 bits) — reuses
+    // the safetensors file rather than adding yet another sidecar for one
+    // u64.
+    entries.push((
+        ADAMW_STEP_COUNT_KEY.to_string(),
+        Array::from_slice(&[(step_count >> 32) as u32, step_count as u32], &[2]),
+    ));
+
+    let path = step_dir.join("optimizer_state.safetensors");
+    let refs: Vec<(&str, &Array)> = entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    Array::save_safetensors(path_as_str(&path)?, &refs);
+    Ok(())
+}
+
+/// Load AdamW optimizer moment state previously written by
+/// [`save_adamw_moments`]. Returns `Ok(None)` (not an error) when
+/// `optimizer_state.safetensors` doesn't exist in `step_dir` — a checkpoint
+/// written before this feature existed, or by a non-SA3 trainer; callers
+/// should treat that as "resume with a warm (zeroed) optimizer start,"
+/// exactly like the old behavior, not fail the whole resume.
+pub fn load_adamw_moments(
+    step_dir: &Path,
+) -> Result<Option<(pmetal_bridge::compat::optimizers::State<(Array, Array)>, u64)>> {
+    let path = step_dir.join("optimizer_state.safetensors");
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let pairs = inline_array::load_safetensors_shard(path_as_str(&path)?).ok_or_else(|| {
+        SftError::Io(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("Failed to load optimizer state from {}", path.display()),
+        ))
+    })?;
+
+    let mut step_count = 0u64;
+    let mut moments: HashMap<String, (Option<Array>, Option<Array>)> = HashMap::new();
+    for (key, value) in pairs {
+        if key == ADAMW_STEP_COUNT_KEY {
+            value.eval();
+            let words = value.as_slice::<u32>();
+            step_count = ((words[0] as u64) << 32) | (words[1] as u64);
+        } else if let Some(base) = key.strip_suffix(ADAMW_M_SUFFIX) {
+            moments.entry(base.to_string()).or_default().0 = Some(value);
+        } else if let Some(base) = key.strip_suffix(ADAMW_V_SUFFIX) {
+            moments.entry(base.to_string()).or_default().1 = Some(value);
+        } else {
+            return Err(SftError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("optimizer_state.safetensors has an unrecognized key {key:?} \
+                         (expected a '{ADAMW_M_SUFFIX}'/'{ADAMW_V_SUFFIX}' suffix or \
+                         '{ADAMW_STEP_COUNT_KEY}')"),
+            )));
+        }
+    }
+
+    let mut state: pmetal_bridge::compat::optimizers::State<(Array, Array)> = HashMap::new();
+    for (key, (m, v)) in moments {
+        let (Some(m), Some(v)) = (m, v) else {
+            return Err(SftError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("optimizer_state.safetensors is missing the m or v half for {key:?}"),
+            )));
+        };
+        state.insert(Rc::from(key.as_str()), (m, v));
+    }
+    Ok(Some((state, step_count)))
 }
 
 /// Write checkpoint files (safetensors + metadata JSON) to a directory.

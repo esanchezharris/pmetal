@@ -21,3 +21,4 @@ pub mod rlkd;
 pub mod serve;
 pub mod tokenize;
 pub mod train;
+pub mod train_audio;
