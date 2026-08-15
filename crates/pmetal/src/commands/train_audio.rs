@@ -69,10 +69,18 @@ pub(crate) async fn run_train_audio(
     /// orchestration at 600-step legs would take tens of minutes; the
     /// override lets the test exercise the identical code path with
     /// tiny legs). Never set it for a real run.
-    let safe_steps_per_process: usize = std::env::var("PMETAL_SAFE_STEPS_PER_PROCESS")
+    let safe_microbatches_per_process: usize = std::env::var("PMETAL_SAFE_STEPS_PER_PROCESS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(600);
+    // The ceiling is a GRAPH-CONSTRUCTION budget, not an optimizer-step
+    // count: one optimizer step at --grad-accum K builds K microbatch
+    // forward+backward graphs, so it consumes ~K units of the per-process
+    // resource-ID budget. Measured confirmation (run23, 2026-08-15): at
+    // grad_accum=2 the crash arrived at ~step 350 — i.e. ~700 microbatch
+    // graphs, exactly the known ~700-750 plain-step crash range. Divide
+    // the cap accordingly (auto-chunk then simply runs more, shorter legs).
+    let safe_steps_per_process: usize = (safe_microbatches_per_process / grad_accum).max(1);
 
     anyhow::ensure!(steps > 0, "--steps must be greater than 0");
     anyhow::ensure!(grad_accum > 0, "--grad-accum must be greater than 0");
