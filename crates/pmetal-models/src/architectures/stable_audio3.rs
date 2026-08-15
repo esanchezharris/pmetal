@@ -520,9 +520,12 @@ impl ContinuousTransformer {
 
         let global_cond = self.global_cond_embedder.forward(global_embed); // [B, 6*EMBED_DIM]
 
+        // Identical every iteration — hoisted out of the 24-block loop
+        // (shaves ~24 graph nodes/step off the Metal resource-ID budget; see
+        // SAFE_STEPS_PER_PROCESS in the train-audio command).
+        let pad = ops::zeros(&[b, NUM_MEMORY_TOKENS, EMBED_DIM], Dtype::Float32);
         for layer in &self.layers {
             let local_emb = layer.to_local_embed.forward(local_add_cond_zeros); // [B, T, EMBED_DIM]
-            let pad = ops::zeros(&[b, NUM_MEMORY_TOKENS, EMBED_DIM], Dtype::Float32);
             let local_emb_padded = ops::concatenate_axis(&[&pad, &local_emb], 1);
             x = layer.forward(&x, context, &global_cond, &local_emb_padded);
         }
