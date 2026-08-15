@@ -61,6 +61,7 @@ pub(crate) async fn run_train_audio(
     const SAFE_STEPS_PER_PROCESS: usize = 600;
 
     anyhow::ensure!(steps > 0, "--steps must be greater than 0");
+    validate_timestep_flags(sigma_matched_timesteps, dist_shift)?;
 
     // If resuming, peek the checkpoint's metadata FIRST (cheap — just reads
     // metadata.json) purely to know `start_step` for the SAFE_STEPS_PER_PROCESS
@@ -233,4 +234,46 @@ pub(crate) async fn run_train_audio(
     }
 
     Ok(())
+}
+
+/// Reject the silently-conflicting timestep-distribution flag pair.
+///
+/// `train_step` resolves `sigma_matched_timesteps` FIRST and `dist_shift`
+/// second (mutually-exclusive branches; single-variable research
+/// discipline), so before this guard existed, passing
+/// `--sigma-matched-timesteps` while dist_shift was ON (its DEFAULT since
+/// 2026-08-13) silently dropped dist_shift — the run's effective recipe
+/// differed from what the flags read. Require the user to spell out the
+/// pair explicitly: `--sigma-matched-timesteps --no-dist-shift`.
+fn validate_timestep_flags(sigma_matched_timesteps: bool, dist_shift: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !(sigma_matched_timesteps && dist_shift),
+        "--sigma-matched-timesteps conflicts with dist_shift, which is ON by default: \
+         the two are mutually-exclusive timestep distributions and the sigma-matched \
+         branch would silently win, making the run's effective recipe differ from \
+         what the flags read. Pass --no-dist-shift explicitly alongside \
+         --sigma-matched-timesteps to run the sigma-matched recipe."
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RED-proved 2026-08-14: written against a stub `Ok(())` body first,
+    /// failed, then the `ensure!` landed.
+    #[test]
+    fn sigma_matched_with_default_dist_shift_is_rejected() {
+        let err = validate_timestep_flags(true, true).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("--no-dist-shift"), "error must tell the user the fix: {msg}");
+    }
+
+    #[test]
+    fn explicit_pair_and_all_other_combinations_pass() {
+        assert!(validate_timestep_flags(true, false).is_ok()); // the explicit pair
+        assert!(validate_timestep_flags(false, true).is_ok()); // default recipe
+        assert!(validate_timestep_flags(false, false).is_ok()); // dist_shift opted out alone
+    }
 }
