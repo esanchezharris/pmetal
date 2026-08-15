@@ -336,6 +336,18 @@ impl AudioDiffusionTrainer {
             let shape = batch.latent.shape();
             let elems: f64 = shape.iter().map(|&d| d as f64).product();
             let (loss_val, gradients) = self.microbatch_forward_backward(batch)?;
+            // MATERIALIZE this microbatch's gradients before the next one
+            // runs. An unevaluated gradient is a lazy graph that retains its
+            // entire backward pass INCLUDING the forward activations —
+            // without this eval, accumulating K microbatches holds ~K full
+            // batches of activation memory and the whole point of
+            // accumulation (batch-K statistics at batch-1 footprint) is
+            // lost. Measured on the real recipe (batch=2 x accum=2): lazy
+            // accumulation ballooned to 49 GB phys_footprint — the exact
+            // batch=4 thrash this feature exists to avoid — vs ~31 GB with
+            // this eval. The gradient arrays themselves are tiny (~86 MB:
+            // 21.5M adapter params at fp32).
+            pmetal_bridge::compat::eval(gradients.values())?;
             loss_weighted += elems * loss_val as f64;
             weight_total += elems;
             per_microbatch.push((elems, gradients));
