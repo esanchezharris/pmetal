@@ -239,6 +239,18 @@ pub struct AudioDiffusionConfig {
     /// Kept independent of `dist_shift` per single-variable discipline: a
     /// `dist_shift`-only run must be evaluated before combining the two.
     pub cfg_dropout_prob: f32,
+    /// Run the fixed-seed eval probe every N optimizer steps (plus once
+    /// before step 1 on a fresh run, and once at the final step). `0`
+    /// disables it. PURE with respect to training — a probe-ON and
+    /// probe-OFF run of the same recipe produce byte-identical final
+    /// adapter weights (proven by `probe_on_off_weight_identity`); see
+    /// `probe.rs`'s module doc comment for the full purity contract and
+    /// why the raw training loss needed replacing as a signal at all.
+    pub probe_every: usize,
+    /// How many clips the probe's fixed grid uses (first N in manifest
+    /// order sharing the first sample's `T_lat`). See
+    /// `probe::DEFAULT_PROBE_CLIPS`.
+    pub probe_clips: usize,
 }
 
 impl AudioDiffusionConfig {
@@ -269,6 +281,8 @@ impl AudioDiffusionConfig {
             inpainting_mix: false,
             dist_shift: true,
             cfg_dropout_prob: 0.0,
+            probe_every: 100,
+            probe_clips: super::probe::DEFAULT_PROBE_CLIPS,
         }
     }
 }

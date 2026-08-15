@@ -20,6 +20,8 @@ pub(crate) async fn run_train_audio(
     warmup_steps: usize,
     checkpoint_every: usize,
     log_every: usize,
+    probe_every: usize,
+    probe_clips: usize,
     weight_decay: f32,
     export_mosh: bool,
     resume_from: Option<&str>,
@@ -162,6 +164,8 @@ pub(crate) async fn run_train_audio(
     config.weight_decay = weight_decay;
     config.checkpoint_every = checkpoint_every;
     config.log_every = log_every;
+    config.probe_every = probe_every;
+    config.probe_clips = probe_clips;
     config.ot_coupling = ot_coupling;
     config.sigma_matched_timesteps = sigma_matched_timesteps;
     config.inpainting_mix = inpainting_mix;

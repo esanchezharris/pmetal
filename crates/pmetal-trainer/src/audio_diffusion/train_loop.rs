@@ -35,6 +35,7 @@ use super::loss::{
     next_noise_key, rectified_flow_mse_loss, sample_rectified_flow_timesteps,
     sample_sigma_matched_timesteps,
 };
+use super::probe::EvalProbe;
 use super::rng_state::{decode_mlx_key, decode_rng_state, encode_mlx_key, hex_encode};
 
 /// Stats for one completed optimizer step.
@@ -416,6 +417,35 @@ impl AudioDiffusionTrainer {
     ) -> Result<Vec<StepStats>> {
         let mut history = Vec::new();
 
+        // Fixed-seed eval probe (see `probe.rs`'s module doc comment —
+        // notably its PURITY contract: probe-ON vs probe-OFF runs produce
+        // byte-identical final weights, proven by
+        // `probe_on_off_weight_identity`). Built once per process from the
+        // loader's samples; its history file accumulates across chunked
+        // `--resume-from` legs.
+        let probe = if self.config.probe_every > 0 {
+            let p = EvalProbe::build(data_loader.samples(), self.config.probe_clips)?;
+            tracing::info!(
+                "eval probe: every {} steps on {} clips {:?} x {} deployed sigmas",
+                self.config.probe_every,
+                p.clip_ids().len(),
+                p.clip_ids(),
+                8,
+            );
+            Some(p)
+        } else {
+            None
+        };
+        // Baseline probe before any training (fresh runs only — a resumed
+        // leg starts mid-run and its predecessor already recorded step 0).
+        if let Some(p) = &probe {
+            if self.step == 0 {
+                let r = p.run(&mut self.model, 0)?;
+                tracing::info!("probe step=0 mean_loss={:.6} ({:.2}s)", r.mean_loss, r.seconds);
+                p.append_history(&self.config.output_dir, &r)?;
+            }
+        }
+
         while self.step < self.config.steps {
             let batch = data_loader.next_batch();
             let stats = self.train_step(&batch)?;
@@ -433,6 +463,20 @@ impl AudioDiffusionTrainer {
             }
 
             let is_last_step = stats.step >= self.config.steps;
+
+            if let Some(p) = &probe {
+                if stats.step % self.config.probe_every == 0 || is_last_step {
+                    let r = p.run(&mut self.model, stats.step)?;
+                    tracing::info!(
+                        "probe step={} mean_loss={:.6} ({:.2}s)",
+                        r.step,
+                        r.mean_loss,
+                        r.seconds
+                    );
+                    p.append_history(&self.config.output_dir, &r)?;
+                }
+            }
+
             if self.config.checkpoint_every > 0
                 && (stats.step % self.config.checkpoint_every == 0 || is_last_step)
             {

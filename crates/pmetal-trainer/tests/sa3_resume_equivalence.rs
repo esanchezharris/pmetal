@@ -401,3 +401,69 @@ fn red_naive_old_scheme_resume_diverges_from_continuous() {
          doesn't, this test can't actually discriminate faithful from unfaithful resume"
     );
 }
+
+/// Run `steps` steps from scratch with an explicit `probe_every`, returning
+/// the final adapter tensors — the probe purity comparison's workhorse.
+fn run_with_probe_every(
+    base: &Sa3Dit,
+    manifest: &Path,
+    steps: usize,
+    seed: u64,
+    probe_every: usize,
+    out_dir: &Path,
+) -> HashMap<std::rc::Rc<str>, Array> {
+    let mut loader = Sa3DataLoader::from_manifest(manifest, 1, seed).expect("load manifest");
+    let mut config = recipe_config(out_dir, steps, seed);
+    config.probe_every = probe_every;
+    let mut trainer = AudioDiffusionTrainer::new(base, config).expect("build trainer");
+    let cm = CheckpointManager::new(out_dir).expect("checkpoint manager");
+    trainer.train(&mut loader, &cm).expect("training run");
+    trainer.model.flatten_params()
+}
+
+/// PURITY: the fixed-seed eval probe must not perturb training AT ALL — a
+/// probe-ON run and a probe-OFF run of the identical recipe must land on
+/// **byte-identical** final adapter weights (`max_adapter_diff == 0.0`
+/// exactly, not a tolerance — the probe does only forward passes from
+/// pre-materialized inputs, so there is no legitimate source of even a
+/// 1-ulp difference).
+///
+/// RED-proved 2026-08-14: with `EvalProbe::run` sabotaged to nudge one
+/// adapter weight by 1e-6 (simulating an accidental in-place mutation, the
+/// realistic impurity class this comparison exists to catch), this test
+/// FAILED with max_adapter_diff > 0; restored, it passes with exactly 0.0.
+/// (Global-KeySequence consumption is covered separately — and cheaply —
+/// by `probe::tests::probe_is_deterministic_and_globally_rng_pure`.)
+#[test]
+fn probe_on_off_weight_identity() {
+    let Some(weights_path) = sa3_dit_weights_path() else {
+        eprintln!("SA3_DIT_WEIGHTS not set and no default found — skipping probe_on_off_weight_identity.");
+        return;
+    };
+    let Some(manifest_path) = sa3_full_manifest_path() else {
+        eprintln!("SA3_FULL_MANIFEST not set and no default found — skipping probe_on_off_weight_identity.");
+        return;
+    };
+
+    let base = load_real_base_model(&weights_path);
+    let seed = 42;
+    let steps = 24; // small but real: probes fire at 0, 8, 16, 24
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    eprintln!("Running {steps} steps probe-OFF...");
+    let params_off = run_with_probe_every(&base, &manifest_path, steps, seed, 0, &tmp.path().join("off"));
+
+    eprintln!("Running {steps} steps probe-ON (every 8)...");
+    let params_on = run_with_probe_every(&base, &manifest_path, steps, seed, 8, &tmp.path().join("on"));
+
+    // The probe-ON run must also have actually probed — otherwise this
+    // comparison is vacuous.
+    let history = tmp.path().join("on").join("probe_history.jsonl");
+    let lines = std::fs::read_to_string(&history).expect("probe_history.jsonl must exist");
+    let n_probes = lines.lines().count();
+    assert!(n_probes >= 4, "expected >=4 probe records (0,8,16,24), got {n_probes}");
+
+    let diff = max_adapter_diff(&params_off, &params_on);
+    eprintln!("probe ON vs OFF: max adapter diff = {diff:.10} over {} tensors", params_off.len());
+    assert_eq!(diff, 0.0, "probe must be PURE: probe-ON and probe-OFF final weights must be byte-identical");
+}

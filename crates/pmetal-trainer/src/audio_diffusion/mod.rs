@@ -30,6 +30,7 @@ pub mod dataset;
 pub mod inpainting;
 pub mod loss;
 pub mod mosh_export;
+pub mod probe;
 pub mod rng_state;
 pub mod train_loop;
 
@@ -44,4 +45,5 @@ pub use loss::{
     sample_sigma_matched_timesteps,
 };
 pub use mosh_export::{MoshExportReport, export_mosh_checkpoint, rust_site_to_torch_module};
+pub use probe::{DEFAULT_PROBE_CLIPS, EvalProbe, ProbeResult};
 pub use train_loop::{AudioDiffusionTrainer, StepStats};

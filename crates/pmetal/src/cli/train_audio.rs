@@ -86,6 +86,24 @@ pub struct TrainAudioArgs {
     #[arg(long = "log-every", default_value = "10")]
     pub log_every: usize,
 
+    /// Run the fixed-seed eval probe every N steps (0 disables). The probe
+    /// is the trustworthy learning signal — the raw per-step training loss
+    /// is dominated by the randomly-sampled timestep and has REPEATEDLY
+    /// pointed the opposite way from reality on this project. Fixed clips x
+    /// fixed noise x the deployed 8-step sampler's own sigma grid; results
+    /// append to `<output>/probe_history.jsonl` (accumulating across
+    /// `--resume-from` legs). Provably pure: probe-ON and probe-OFF runs
+    /// produce byte-identical final adapter weights (see
+    /// `pmetal_trainer::audio_diffusion::probe`'s doc comment).
+    #[arg(long = "probe-every", default_value = "100")]
+    pub probe_every: usize,
+
+    /// How many clips the eval probe's fixed grid uses (first N in
+    /// manifest order sharing the first sample's T_lat). More clips =
+    /// smoother signal, slower probe.
+    #[arg(long = "probe-clips", default_value = "4")]
+    pub probe_clips: usize,
+
     /// AdamW weight decay. Official recipe default: 0.01.
     #[arg(long = "weight-decay", default_value = "0.01")]
     pub weight_decay: f32,
