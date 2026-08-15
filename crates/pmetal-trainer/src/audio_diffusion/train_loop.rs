@@ -272,8 +272,106 @@ impl AudioDiffusionTrainer {
     /// base weights are never part of the parameter tree at all, so there's
     /// nothing to accidentally update).
     pub fn train_step(&mut self, batch: &Sa3Batch) -> Result<StepStats> {
-        let start = Instant::now();
+        self.train_step_microbatches(std::slice::from_ref(batch))
+    }
 
+    /// One optimizer step over `batches.len()` microbatches — gradient
+    /// accumulation. The element-count-WEIGHTED mean of the per-microbatch
+    /// gradients (see [`accumulate_mean_grads`]) equals the gradient of one
+    /// mean-MSE over the union of all microbatches' samples (up to float
+    /// reassociation) — short final batches and mixed-T_lat buckets
+    /// included — so `--batch-size 2
+    /// --grad-accum 2` recovers batch=4's gradient statistics at batch=2's
+    /// ~31 GB footprint instead of batch=4's measured-thrashing ~49 GB
+    /// (see `check_footprint`'s doc in `commands::train_audio`). Proven
+    /// numerically by `accumulated_grads_match_combined_batch` and
+    /// structurally by the accumulating resume-equivalence test.
+    ///
+    /// A single-element slice is BYTE-IDENTICAL to the historical
+    /// `train_step` path: same RNG call sequence, no gradient scaling
+    /// (skipped at K=1), one optimizer update — guarded by the step-50
+    /// determinism anchor.
+    ///
+    /// Each microbatch draws its own timesteps/noise (the RNG streams
+    /// advance per microbatch, not per optimizer step); checkpoints only
+    /// ever happen at optimizer-step boundaries, so faithful resume is
+    /// unaffected. `ot_coupling` with more than one microbatch is REJECTED
+    /// here (per-microbatch OT re-pairing is a different recipe than
+    /// full-batch OT — refusing beats silently training something else).
+    pub fn train_step_microbatches(&mut self, batches: &[Sa3Batch]) -> Result<StepStats> {
+        let start = Instant::now();
+        let k = batches.len();
+        if k == 0 {
+            return Err(SftError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "train_step_microbatches: empty microbatch list",
+            )));
+        }
+        if k > 1 {
+            if self.config.ot_coupling {
+                return Err(SftError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "gradient accumulation with ot_coupling is not supported: OT re-pairs noise \
+                     within each microbatch, which is a DIFFERENT recipe than full-batch OT \
+                     coupling — run either --ot-coupling or --grad-accum, not both",
+                )));
+            }
+        }
+
+        let lr = self.learning_rate_for(self.step);
+        self.optimizer.set_lr(lr);
+
+        let mut per_microbatch: Vec<(f64, pmetal_bridge::compat::FlattenedModuleParam)> =
+            Vec::with_capacity(k);
+        let mut loss_weighted = 0.0f64;
+        let mut weight_total = 0.0f64;
+        for batch in batches {
+            // Element count of this microbatch's loss mean — the exact
+            // weight that makes the weighted gradient combine equal the
+            // gradient of one mean-MSE over the UNION of all samples.
+            // (T_lat bucketing can legitimately yield a short final batch
+            // — e.g. 31 same-T_lat samples at batch 2 — and different
+            // buckets have different T_lat, so element count, not sample
+            // count, is the correct weight.)
+            let shape = batch.latent.shape();
+            let elems: f64 = shape.iter().map(|&d| d as f64).product();
+            let (loss_val, gradients) = self.microbatch_forward_backward(batch)?;
+            loss_weighted += elems * loss_val as f64;
+            weight_total += elems;
+            per_microbatch.push((elems, gradients));
+        }
+        let gradients = accumulate_mean_grads(per_microbatch);
+
+        self.optimizer.update(&mut self.model, gradients)?;
+
+        // Evaluate params, loss, AND the AdamW optimizer's per-tensor moment
+        // state (m, v) every step — see the resource-ceiling writeup in
+        // `microbatch_forward_backward`'s history (this eval discipline is
+        // good practice but was proven NOT to be the fix for the ~700-750
+        // step Metal resource-ID crash; process chunking is).
+        pmetal_bridge::compat::eval_params(self.model.trainable_parameters())?;
+        pmetal_bridge::compat::eval(self.optimizer.updatable_states())?;
+
+        self.step += 1;
+
+        Ok(StepStats {
+            step: self.step,
+            loss: (loss_weighted / weight_total) as f32,
+            learning_rate: lr,
+            step_seconds: start.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// Forward + backward for ONE microbatch: timestep sampling, noise
+    /// draw, optional inpaint/CFG-dropout, `value_and_grad`. Advances the
+    /// timestep RNG and noise key; touches neither the optimizer nor the
+    /// step counter. Split out of the historical `train_step` verbatim so
+    /// gradient accumulation could loop it — the K=1 call sequence is
+    /// unchanged (anchored by the step-50 determinism check).
+    fn microbatch_forward_backward(
+        &mut self,
+        batch: &Sa3Batch,
+    ) -> Result<(f32, pmetal_bridge::compat::FlattenedModuleParam)> {
         let batch_size = batch.ids.len();
         let timesteps = if self.config.sigma_matched_timesteps {
             // Trial 2: sample in a neighborhood of the deployed 8-step
@@ -322,9 +420,6 @@ impl AudioDiffusionTrainer {
             batch.cross_attn_cond_raw.clone()
         };
 
-        let lr = self.learning_rate_for(self.step);
-        self.optimizer.set_lr(lr);
-
         let loss_fn = |model: &mut Sa3DitLora,
                        (noised, t, cross, global, target): (
             &Array,
@@ -345,54 +440,23 @@ impl AudioDiffusionTrainer {
             Ok(loss)
         };
 
+        // The per-step eval discipline (params + optimizer moments, in the
+        // caller) is good practice but was measured NOT to be the fix for
+        // the ~700-750-step `[metal::malloc] Resource limit (499000)
+        // exceeded` crash: three independent full-scratch 1200-step runs
+        // crashed at the same step with and without it, and a 4-variant
+        // memory bisection showed every variant flat in bytes. The crash is
+        // a macOS Metal per-process resource-ID ceiling; the verified fix
+        // is process-boundary resumption (`--resume-from` / auto-chunk),
+        // not eval/dealloc discipline. Full writeup: the
+        // safe-steps-per-process doc comment in `commands::train_audio`.
         let mut loss_and_grad = nn::value_and_grad(loss_fn);
         let inputs = (&rf.noised_input, &rf.t, &cross_attn_cond, &batch.global_cond_raw, &rf.target);
         let (mut loss, gradients) = loss_and_grad(&mut self.model, inputs)?;
 
-        self.optimizer.update(&mut self.model, gradients)?;
-
-        // Evaluate params, loss, AND the AdamW optimizer's per-tensor moment
-        // state (m, v) every step — good practice regardless (matches the
-        // established `eval_training_state` pattern in
-        // `crate::training_loop::step_functions`, used by the LLM
-        // `run_compiled`/`run_packed` paths, whose doc comment warns that
-        // skipping the optimizer states "leaves params and optimizer states
-        // (momentum, velocity) as lazy nodes, causing Metal resource
-        // exhaustion on long runs"). HOWEVER: measured on this codebase's
-        // SA3 path specifically, this does NOT fix the crash below. A real
-        // 1200-step run (Phase 6) hit `[metal::malloc] Resource limit
-        // (499000) exceeded` at step ~700-750 across THREE independent
-        // full-scratch attempts — (1) no mitigation, (2) periodic
-        // `clear_cache()`, (3) clear_cache() + this eval-optimizer-state
-        // change — with the crash step count UNCHANGED each time. A
-        // follow-up measurement (`debug_leak_bisection`, since removed —
-        // see git history if resurrecting it) tracked
-        // `pmetal_bridge::inline_array::get_active_memory()` /
-        // `get_cache_memory()` / `get_peak_memory()` every 10 steps for 150
-        // steps on both the full step and a forward-pass-only variant: BOTH
-        // showed completely flat memory (bytes) — no leak, no drift. So the
-        // crash is very likely a macOS Metal per-process resource-ID
-        // (handle count) ceiling, independent of memory bytes and not
-        // something this application's eval/dealloc discipline controls.
-        // The verified, working fix is process-boundary resumption — see
-        // `AudioDiffusionTrainer::resume_from_checkpoint` and
-        // `pmetal train-audio --resume-from`: a fresh process gets a fresh
-        // resource-ID budget, so chaining runs of ~600 steps (safely under
-        // the ~700-750 ceiling) reliably completes what one process cannot.
-        pmetal_bridge::compat::eval_params(self.model.trainable_parameters())?;
-        pmetal_bridge::compat::eval(self.optimizer.updatable_states())?;
-
         loss.eval();
         let loss_val = loss.item_f32();
-
-        self.step += 1;
-
-        Ok(StepStats {
-            step: self.step,
-            loss: loss_val,
-            learning_rate: lr,
-            step_seconds: start.elapsed().as_secs_f64(),
-        })
+        Ok((loss_val, gradients))
     }
 
     /// Run the full training loop: pull batches from `data_loader` (via its
@@ -447,8 +511,15 @@ impl AudioDiffusionTrainer {
         }
 
         while self.step < self.config.steps {
-            let batch = data_loader.next_batch();
-            let stats = self.train_step(&batch)?;
+            let stats = if self.config.grad_accum > 1 {
+                let batches: Vec<Sa3Batch> =
+                    (0..self.config.grad_accum).map(|_| data_loader.next_batch()).collect();
+                self.train_step_microbatches(&batches)?
+            } else {
+                // Byte-identical historical path (no Vec, no scaling).
+                let batch = data_loader.next_batch();
+                self.train_step(&batch)?
+            };
 
             if self.config.log_every > 0
                 && (stats.step % self.config.log_every == 0 || stats.step == self.config.steps)
@@ -540,6 +611,58 @@ impl AudioDiffusionTrainer {
     }
 }
 
+/// Element-count-WEIGHTED mean of per-microbatch gradient maps (each entry
+/// is `(element_count, grads)`) — the gradient-accumulation combine step,
+/// extracted so `accumulated_grads_match_combined_batch` can test the
+/// PRODUCTION code path rather than a reimplementation.
+///
+/// Weighting by loss-element count (`B*C*T` per microbatch) makes the
+/// combined gradient EXACTLY the gradient of one mean-MSE over the union
+/// of all microbatches' samples — including short final batches and
+/// mixed-T_lat buckets, where a plain 1/K mean would be wrong. For
+/// equal-size microbatches the weights collapse to the plain mean.
+///
+/// A single-element list is returned untouched (no scaling op at all) —
+/// that is what keeps `--grad-accum 1` byte-identical to the historical
+/// path (`x * 1.0` is exact in IEEE, but not adding the node at all is
+/// exactly-the-same-graph, which is the stronger guarantee the determinism
+/// anchor pins).
+fn accumulate_mean_grads(
+    mut per_microbatch: Vec<(f64, pmetal_bridge::compat::FlattenedModuleParam)>,
+) -> pmetal_bridge::compat::FlattenedModuleParam {
+    let k = per_microbatch.len();
+    assert!(k >= 1, "accumulate_mean_grads: empty gradient list");
+    if k == 1 {
+        // Untouched — no scaling node at all, keeping --grad-accum 1
+        // exactly-the-same-graph as the historical path.
+        return per_microbatch.remove(0).1;
+    }
+    let total: f64 = per_microbatch.iter().map(|(w, _)| w).sum();
+    assert!(total > 0.0, "accumulate_mean_grads: zero total weight");
+    let mut acc: Option<pmetal_bridge::compat::FlattenedModuleParam> = None;
+    for (w, gradients) in per_microbatch {
+        let scale = Array::from_f32((w / total) as f32);
+        match &mut acc {
+            None => {
+                let mut first = gradients;
+                for g in first.values_mut() {
+                    *g = g.multiply(&scale);
+                }
+                acc = Some(first);
+            }
+            Some(acc_map) => {
+                for (key, g) in gradients {
+                    let entry = acc_map
+                        .get_mut(&key)
+                        .unwrap_or_else(|| panic!("gradient key {key} missing from accumulator"));
+                    *entry = entry.add(&g.multiply(&scale));
+                }
+            }
+        }
+    }
+    acc.expect("k >= 2")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,6 +738,111 @@ mod tests {
             .collect();
         std::fs::write(dest, serde_json::to_string_pretty(&trimmed).unwrap())
             .expect("write trimmed manifest");
+    }
+
+    /// Gradient accumulation's core identity, on the REAL model + the REAL
+    /// combine code: for mean-MSE over equal-size microbatches, the mean of
+    /// the per-microbatch gradients (via the production
+    /// [`accumulate_mean_grads`]) equals the one-big-batch gradient within
+    /// float-reassociation tolerance. Random-init weights (no real assets
+    /// needed), fixed synthetic inputs — every random axis pinned by
+    /// explicit keys, so this is a pure math check.
+    ///
+    /// RED-proved 2026-08-14 against a sabotaged `accumulate_mean_grads`
+    /// that skipped the 1/K scaling — failed with rel err ~1.0, restored,
+    /// passes at ~1e-6.
+    #[test]
+    fn accumulated_grads_match_combined_batch() {
+        use pmetal_bridge::compat::{Dtype, nn, ops, random};
+
+        let base = Sa3Dit::new().expect("random-init base");
+        let lora_cfg =
+            pmetal_core::LoraConfig { r: 2, alpha: 2.0, use_dora: true, ..Default::default() };
+        let mut model = Sa3DitLora::from_base(&base, &lora_cfg).expect("wrap");
+        model.set_training(true);
+
+        // Fixed inputs, batch of 4, tiny T_lat.
+        let (b, t_lat) = (4, 8);
+        let key = |s: u64| random::key_from_seed(s);
+        let noised = random::normal_with_key(&[b, 256, t_lat], Dtype::Float32, &key(1));
+        let t = random::uniform_range(0.1, 0.9, &[b], Dtype::Float32);
+        let cross = random::normal_with_key(&[b, 257, 768], Dtype::Float32, &key(2));
+        let global = random::normal_with_key(&[b, 768], Dtype::Float32, &key(3));
+        let target = random::normal_with_key(&[b, 256, t_lat], Dtype::Float32, &key(4));
+
+        let loss_fn = |model: &mut Sa3DitLora,
+                       (noised, t, cross, global, target): (
+            &Array,
+            &Array,
+            &Array,
+            &Array,
+            &Array,
+        )|
+         -> std::result::Result<Array, Exception> {
+            let pred = model
+                .forward(noised, t, cross, global, None)
+                .map_err(|e| Exception::custom(e.to_string()))?;
+            Ok(rectified_flow_mse_loss(&pred, target))
+        };
+
+        // One combined batch-4 gradient.
+        let mut vag = nn::value_and_grad(loss_fn);
+        let (_, grads_full) =
+            vag(&mut model, (&noised, &t, &cross, &global, &target)).expect("full batch");
+
+        // The same 4 samples re-fed as microbatches, combined by the
+        // PRODUCTION accumulate path — both an equal split (2+2) and an
+        // UNEQUAL one (3+1, exercising the element-count weighting exactly
+        // as a T_lat-bucketed short final batch does).
+        let half = |a: &Array, lo: i32, hi: i32| ops::slice_axis(a, 0, lo, hi);
+        let mut split_grads = |splits: &[(i32, i32)]| {
+            let mut per_mb = Vec::new();
+            for &(lo, hi) in splits {
+                let (hn, ht, hc, hg, htg) = (
+                    half(&noised, lo, hi),
+                    half(&t, lo, hi),
+                    half(&cross, lo, hi),
+                    half(&global, lo, hi),
+                    half(&target, lo, hi),
+                );
+                // Fresh value_and_grad instance per microbatch — the
+                // closure's input-tuple lifetime is fixed at its first
+                // call, so reusing `vag` (already bound to the outer
+                // arrays' lifetime) can't accept these shorter-lived
+                // slices.
+                let mut vag_mb = nn::value_and_grad(loss_fn);
+                let (_, g) = vag_mb(&mut model, (&hn, &ht, &hc, &hg, &htg)).expect("microbatch");
+                let elems = ((hi - lo) as f64) * 256.0 * t_lat as f64;
+                per_mb.push((elems, g));
+            }
+            accumulate_mean_grads(per_mb)
+        };
+
+        let compare = |label: &str, grads_accum: &pmetal_bridge::compat::FlattenedModuleParam| {
+            let mut max_abs = 0.0f32;
+            let mut max_mag = 0.0f32;
+            assert_eq!(grads_full.len(), grads_accum.len());
+            for (kname, gf) in &grads_full {
+                let ga = grads_accum.get(kname).expect("same keys");
+                let d = gf.subtract(ga).abs().max(None).item_f32();
+                let m = gf.abs().max(None).item_f32();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                if m > max_mag {
+                    max_mag = m;
+                }
+            }
+            let rel = max_abs / max_mag.max(1e-20);
+            eprintln!("{label} vs batch4: max_abs={max_abs:.3e} max_mag={max_mag:.3e} rel={rel:.3e}");
+            assert!(
+                rel < 1e-4,
+                "{label}: accumulated gradient must match the combined-batch gradient (rel err {rel:.3e})"
+            );
+        };
+
+        compare("accum(2x2)", &split_grads(&[(0, 2), (2, 4)]));
+        compare("accum(3+1)", &split_grads(&[(0, 3), (3, 4)]));
     }
 
     /// The Phase 4 "done" bar's actual "can it learn anything" check: a

@@ -64,6 +64,20 @@ pub struct TrainAudioArgs {
     #[arg(long = "steps")]
     pub steps: usize,
 
+    /// Gradient accumulation: microbatches of `--batch-size` per optimizer
+    /// step (default 1 = the byte-identical historical path). Microbatch
+    /// gradients combine as an element-count-weighted mean (exact for
+    /// mean-MSE over the union of samples, short final batches included),
+    /// so `--batch-size 2 --grad-accum 2` recovers batch=4's gradient statistics while holding only
+    /// batch=2's ~31 GB footprint at once — batch=4 literally (~49 GB)
+    /// measurably THRASHES a 64 GB machine (see --allow-oversized-batch).
+    /// This is the recommended production config for the validated
+    /// effective-batch-4 recipe on this hardware. Incompatible with
+    /// --ot-coupling (per-microbatch OT re-pairing is a different recipe;
+    /// the combination is rejected up front).
+    #[arg(long = "grad-accum", default_value = "1")]
+    pub grad_accum: usize,
+
     /// Random seed (dataset shuffling + MLX RNG + timestep sampling).
     #[arg(long = "seed", default_value = "42")]
     pub seed: u64,

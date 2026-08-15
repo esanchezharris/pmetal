@@ -16,6 +16,7 @@ pub(crate) async fn run_train_audio(
     learning_rate: f32,
     batch_size: usize,
     steps: usize,
+    grad_accum: usize,
     seed: u64,
     warmup_steps: usize,
     checkpoint_every: usize,
@@ -74,6 +75,12 @@ pub(crate) async fn run_train_audio(
         .unwrap_or(600);
 
     anyhow::ensure!(steps > 0, "--steps must be greater than 0");
+    anyhow::ensure!(grad_accum > 0, "--grad-accum must be greater than 0");
+    anyhow::ensure!(
+        !(ot_coupling && grad_accum > 1),
+        "--ot-coupling with --grad-accum > 1 is not supported: OT re-pairs noise within each \
+         microbatch, a DIFFERENT recipe than full-batch OT coupling — pick one"
+    );
     validate_timestep_flags(sigma_matched_timesteps, dist_shift)?;
     match check_footprint(batch_size, physical_ram_gb(), allow_oversized_batch)? {
         Some(warning) => tracing::warn!("{warning}"),
@@ -142,6 +149,7 @@ pub(crate) async fn run_train_audio(
             learning_rate,
             batch_size,
             steps,
+            grad_accum,
             seed,
             warmup_steps,
             checkpoint_every,
@@ -216,6 +224,7 @@ pub(crate) async fn run_train_audio(
     config.log_every = log_every;
     config.probe_every = probe_every;
     config.probe_clips = probe_clips;
+    config.grad_accum = grad_accum;
     config.ot_coupling = ot_coupling;
     config.sigma_matched_timesteps = sigma_matched_timesteps;
     config.inpainting_mix = inpainting_mix;
@@ -329,6 +338,7 @@ struct ChunkedRunArgs<'a> {
     learning_rate: f32,
     batch_size: usize,
     steps: usize,
+    grad_accum: usize,
     seed: u64,
     warmup_steps: usize,
     checkpoint_every: usize,
@@ -396,6 +406,7 @@ fn orchestrate_chunked_run(a: ChunkedRunArgs<'_>) -> anyhow::Result<()> {
             .args(["--lora-alpha", &a.lora_alpha.to_string()])
             .args(["--learning-rate", &a.learning_rate.to_string()])
             .args(["--batch-size", &a.batch_size.to_string()])
+            .args(["--grad-accum", &a.grad_accum.to_string()])
             .args(["--steps", &target.to_string()])
             .args(["--seed", &a.seed.to_string()])
             .args(["--warmup-steps", &a.warmup_steps.to_string()])

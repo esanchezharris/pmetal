@@ -467,3 +467,60 @@ fn probe_on_off_weight_identity() {
     eprintln!("probe ON vs OFF: max adapter diff = {diff:.10} over {} tensors", params_off.len());
     assert_eq!(diff, 0.0, "probe must be PURE: probe-ON and probe-OFF final weights must be byte-identical");
 }
+
+/// Faithful resume must hold UNDER GRADIENT ACCUMULATION too: the RNG
+/// streams advance per MICROBATCH (2x per optimizer step at accum=2), so a
+/// checkpoint's saved stream state must land the resumed process on the
+/// exact same microbatch boundary. 8+resume+8 accumulating steps vs 16
+/// continuous accumulating steps: post-seam losses AND final adapters must
+/// match to the same bound the plain green test uses.
+#[test]
+fn faithful_resume_holds_under_grad_accum() {
+    let Some(weights_path) = sa3_dit_weights_path() else {
+        eprintln!("SA3_DIT_WEIGHTS not set and no default found — skipping faithful_resume_holds_under_grad_accum.");
+        return;
+    };
+    let Some(manifest_path) = sa3_full_manifest_path() else {
+        eprintln!("SA3_FULL_MANIFEST not set and no default found — skipping faithful_resume_holds_under_grad_accum.");
+        return;
+    };
+
+    let base = load_real_base_model(&weights_path);
+    let seed = 42;
+    let (leg1_steps, total_steps) = (8, 16);
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let accum_config = |out: &Path, steps: usize| {
+        let mut c = recipe_config(out, steps, seed);
+        c.batch_size = 2;
+        c.grad_accum = 2; // effective batch 4, two microbatches per step
+        c.probe_every = 0;
+        c
+    };
+    let run = |out: &Path, steps: usize, resume: Option<&Path>| -> (Vec<f32>, HashMap<std::rc::Rc<str>, Array>) {
+        let mut loader = Sa3DataLoader::from_manifest(&manifest_path, 2, seed).expect("load manifest");
+        let mut trainer = AudioDiffusionTrainer::new(&base, accum_config(out, steps)).expect("build trainer");
+        if let Some(dir) = resume {
+            let applied = trainer.resume_from_checkpoint(dir, &mut loader).expect("resume");
+            assert!(applied > 0);
+        }
+        let cm = CheckpointManager::new(out).expect("checkpoint manager");
+        let history = trainer.train(&mut loader, &cm).expect("train");
+        (history.into_iter().map(|s| s.loss).collect(), trainer.model.flatten_params())
+    };
+
+    eprintln!("continuous {total_steps} accumulating steps...");
+    let cont_dir = tmp.path().join("cont");
+    let (cont_losses, cont_params) = run(&cont_dir, total_steps, None);
+
+    eprintln!("chunked {leg1_steps}+resume+{} accumulating steps...", total_steps - leg1_steps);
+    let chunk_dir = tmp.path().join("chunk");
+    let (_, _) = run(&chunk_dir, leg1_steps, None);
+    let (leg2_losses, leg2_params) = run(&chunk_dir, total_steps, Some(&chunk_dir.join(format!("step_{leg1_steps}"))));
+
+    let deviation = max_abs_diff(&cont_losses[leg1_steps..], &leg2_losses);
+    let weight_diff = max_adapter_diff(&cont_params, &leg2_params);
+    eprintln!("accum resume: post-seam loss deviation={deviation:.8} final weight diff={weight_diff:.10}");
+    assert!(deviation <= 1e-3, "accumulating resume must track the continuous run (loss deviation {deviation})");
+    assert!(weight_diff <= 1e-5, "accumulating resume final weights must match (diff {weight_diff})");
+}

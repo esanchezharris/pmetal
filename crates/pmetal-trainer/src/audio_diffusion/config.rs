@@ -251,6 +251,19 @@ pub struct AudioDiffusionConfig {
     /// order sharing the first sample's `T_lat`). See
     /// `probe::DEFAULT_PROBE_CLIPS`.
     pub probe_clips: usize,
+    /// Gradient accumulation: microbatches per optimizer step. `1`
+    /// (default) is the byte-identical historical path. Microbatch
+    /// gradients combine as an element-count-weighted mean (exact for
+    /// mean-MSE over the union, short/mixed-T_lat batches included), so
+    /// `batch_size=B, grad_accum=K` recovers
+    /// the gradient statistics of `batch_size=B*K` at a fraction of the
+    /// memory footprint (~13 GB + 9 GB x B held at once instead of
+    /// 9 GB x B*K) — the recommended way to run the validated
+    /// effective-batch-4 recipe on a 64 GB machine, where a literal
+    /// batch=4 measurably thrashes swap. Incompatible with `ot_coupling`
+    /// (per-microbatch OT is a different recipe; rejected, not silently
+    /// accepted). See [`crate::audio_diffusion::AudioDiffusionTrainer::train_step_microbatches`].
+    pub grad_accum: usize,
 }
 
 impl AudioDiffusionConfig {
@@ -283,6 +296,7 @@ impl AudioDiffusionConfig {
             cfg_dropout_prob: 0.0,
             probe_every: 100,
             probe_clips: super::probe::DEFAULT_PROBE_CLIPS,
+            grad_accum: 1,
         }
     }
 }
