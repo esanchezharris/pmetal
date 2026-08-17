@@ -69,6 +69,7 @@ pub mod adam8bit;
 pub mod adamw_groups;
 pub mod adaptive_lr;
 pub mod ane_reward;
+pub mod audio_diffusion;
 pub mod callbacks;
 pub mod checkpoint;
 pub mod checkpointing;

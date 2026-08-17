@@ -49,6 +49,14 @@ void mlx_inline_random_bernoulli(mlx_inline_array* dst, const mlx_inline_array* 
 void mlx_inline_random_seed(uint64_t seed);
 void mlx_inline_random_randint(mlx_inline_array* dst, int low, int high, const int* shape, int ndim, int dtype);
 
+// Explicit-key variants — for faithful (bit-exact, checkpointable) RNG state
+// threading in `pmetal-trainer`'s audio-diffusion (SA3) training loop. Unlike
+// the implicit-global-key samplers above, these never touch MLX's hidden
+// default `KeySequence` singleton, so the caller's own key array IS the
+// entire RNG state and can be saved/restored like any other tensor.
+void mlx_inline_random_split(mlx_inline_array* dst_a, mlx_inline_array* dst_b, const mlx_inline_array* key);
+void mlx_inline_random_normal_with_key(mlx_inline_array* dst, const int* shape, int ndim, int dtype, const mlx_inline_array* key);
+
 #ifdef __cplusplus
 }
 #endif

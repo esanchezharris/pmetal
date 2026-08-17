@@ -26,6 +26,16 @@ pub mod qwen3;
 pub mod qwen3_moe;
 pub mod qwen3_next;
 pub mod qwen3_next_inline;
+// Phase 0 feasibility spike (SA3 LoRA local-training investigation) —
+// throwaway, not wired into DynamicModel/CausalLMModel. Deliberately NOT
+// re-exported via `pub use stable_audio3_spike::*` below to keep it out of
+// the crate's normal glob namespace.
+pub mod stable_audio3_spike;
+// Phase 1: the real (permanent) SA3-medium DiT port. Also deliberately NOT
+// wired into DynamicModel/CausalLMModel and NOT glob-exported (see the
+// module doc comment in stable_audio3.rs) — training code in later phases
+// constructs `Sa3Dit` directly via `pmetal_models::architectures::stable_audio3::Sa3Dit`.
+pub mod stable_audio3;
 pub mod t5;
 pub mod vae;
 pub mod whisper;

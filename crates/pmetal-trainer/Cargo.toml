@@ -29,6 +29,16 @@ pmetal-distributed = { workspace = true, optional = true }
 pmetal-hub = { workspace = true, optional = true }
 pmetal-bridge = { workspace = true }
 rand = { workspace = true }
+# Direct dependency on the ChaCha12 RNG `rand`'s own `StdRng` wraps
+# internally (same algorithm, byte-identical output for a given seed — see
+# `crates/pmetal-trainer/src/audio_diffusion/rng_state.rs`'s doc comment).
+# `StdRng` itself exposes no state getter/setter, so faithful (bit-exact)
+# checkpoint resume uses this crate's public `serialize_state`/
+# `deserialize_state` directly instead. Already a transitive dependency via
+# `rand` 0.10's own `StdRng` implementation — this just names the same
+# resolved version explicitly.
+chacha20 = { version = "0.10", features = ["rng"] }
+safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

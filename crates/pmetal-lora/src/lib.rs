@@ -79,6 +79,7 @@ pub mod qwen3_moe_qlora;
 pub mod qwen3_next_lora;
 pub mod qwen3_next_qlora;
 pub mod qwen3_qlora;
+pub mod stable_audio3_lora;
 mod trainable;
 
 pub use adapter::*;
@@ -130,4 +131,5 @@ pub use qwen3_moe_qlora::*;
 pub use qwen3_next_lora::*;
 pub use qwen3_next_qlora::*;
 pub use qwen3_qlora::*;
+pub use stable_audio3_lora::*;
 pub use trainable::*;

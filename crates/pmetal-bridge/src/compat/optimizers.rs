@@ -64,6 +64,41 @@ impl AdamW {
         }
     }
 
+    /// Override the Adam beta coefficients (default: 0.9, 0.999).
+    ///
+    /// Passthrough to the inner `crate::optimizer::AdamW::with_betas` —
+    /// `AdamWBuilder::betas()` accepts this value but silently drops it
+    /// (its `build()` only forwards `lr`/`weight_decay`), so callers that
+    /// need non-default betas (e.g. the SA3 training recipe's `[0.9, 0.95]`,
+    /// matching the official `train_lora.py`) must build via `AdamW::new`
+    /// and call this directly.
+    pub fn with_betas(mut self, beta1: f32, beta2: f32) -> Self {
+        self.inner = self.inner.with_betas(beta1, beta2);
+        self
+    }
+
+    /// Override the learning rate applied to parameters `default_classifier`
+    /// buckets as `ParamClass::Embedding` (default: `5e-5`, a value tuned for
+    /// LLM `embed_tokens`/`lm_head`-style lookup tables).
+    ///
+    /// Passthrough to `crate::optimizer::AdamW::with_embedding_lr`. Needed by
+    /// any caller whose parameter names contain the literal substring
+    /// `"embed"` for a reason OTHER than "this is a big vocabulary lookup
+    /// table that wants its own LR" — `default_classifier`'s `contains
+    /// ("embed")` heuristic (`crates/pmetal-bridge/src/optimizer.rs`) was
+    /// written for LLM checkpoints and has no way to tell that apart from a
+    /// small architectural MLP that merely happens to be named `to_*_embed`
+    /// (SA3's conditioning-projection layers: `to_cond_embed`,
+    /// `to_global_embed`, `to_timestep_embed`, `to_local_embed`,
+    /// `global_cond_embedder` — see `pmetal_lora::stable_audio3_lora`'s
+    /// module doc comment for the full 228-target list). See
+    /// `AudioDiffusionTrainer::new`'s call site for why the SA3 trainer must
+    /// call this.
+    pub fn with_embedding_lr(mut self, lr: f32) -> Self {
+        self.inner = self.inner.with_embedding_lr(lr);
+        self
+    }
+
     /// Advance the inner optimizer's step counter by one.
     ///
     /// Must be called once per training step before calling `update_single`

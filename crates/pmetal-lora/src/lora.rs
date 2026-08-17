@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::Path;
 
-use pmetal_bridge::compat::{Array, Dtype, Exception, nn};
+use pmetal_bridge::compat::{
+    Array, Dtype, Exception, ModuleParamMut, ModuleParamRef, ModuleParameters, NestedValue, nn,
+};
 
 use pmetal_core::LoraConfig;
 
@@ -847,6 +849,19 @@ impl LinearAdapter {
         }
     }
 
+    /// Forward pass using DoRA's **exact** column norm (computed on
+    /// `V = weight + scale*(lora_b@lora_a)`) rather than `forward()`'s fast
+    /// `||weight||`-only approximation — see
+    /// [`crate::dora::DoraLinear::forward_exact`] for the full rationale.
+    /// For `Lora(_)` this is identical to `forward()` (plain LoRA has no
+    /// norm-rescaling term to approximate).
+    pub fn forward_exact(&mut self, x: &Array) -> Result<Array, LoraError> {
+        match self {
+            Self::Lora(l) => l.forward(x),
+            Self::Dora(d) => d.forward_exact(x),
+        }
+    }
+
     /// Set training mode (controls dropout).
     pub fn set_training(&mut self, training: bool) {
         match self {
@@ -942,6 +957,89 @@ impl LinearAdapter {
             Self::Lora(l) => l.merge(),
             Self::Dora(d) => d.merge(),
         }
+    }
+}
+
+/// `ModuleParameters` impl for `LinearAdapter` — makes every `LoraLinear`/
+/// `DoraLinear` leaf directly usable by `nn::value_and_grad`/`Optimizer::
+/// update` (see `pmetal-bridge/src/compat/nn.rs::value_and_grad` and
+/// `optimizers.rs::Optimizer::update`, both of which are generic over any
+/// `M: ModuleParameters`).
+///
+/// Exposes exactly the trainable leaves (`lora_a`, `lora_b`, and — for DoRA
+/// — `magnitude`); the frozen base `weight`/`bias` are intentionally never
+/// part of this tree, matching `LlamaLoraForCausalLM`'s manual
+/// `ModuleParameters` impl (`llama_lora.rs`) which this mirrors. Field
+/// access (rather than the `lora_a()`/`lora_b()`/`extra_params_mut()`
+/// accessor methods) is required for `parameters_mut()`: two sequential
+/// `&mut self` accessor calls would both need to outlive the function's
+/// return, which the borrow checker rejects; matching once and taking
+/// disjoint `&mut` field refs from the same binding does not have that
+/// problem (the same pattern `llama_lora.rs::adapter_params_mut` uses).
+///
+/// This is a pure addition — no existing `LinearAdapter` method or behavior
+/// changes — so it's safe for every other `pmetal-lora` architecture that
+/// already uses `LinearAdapter` without going through `ModuleParameters`.
+impl ModuleParameters for LinearAdapter {
+    fn num_parameters(&self) -> usize {
+        self.num_trainable_params()
+    }
+
+    fn parameters(&self) -> ModuleParamRef<'_> {
+        let mut out = ModuleParamRef::new();
+        match self {
+            LinearAdapter::Lora(l) => {
+                out.insert(std::rc::Rc::from("lora_a"), NestedValue::Value(&l.lora_a));
+                out.insert(std::rc::Rc::from("lora_b"), NestedValue::Value(&l.lora_b));
+            }
+            LinearAdapter::Dora(d) => {
+                out.insert(std::rc::Rc::from("lora_a"), NestedValue::Value(&d.lora_a));
+                out.insert(std::rc::Rc::from("lora_b"), NestedValue::Value(&d.lora_b));
+                out.insert(std::rc::Rc::from("magnitude"), NestedValue::Value(&d.magnitude));
+            }
+        }
+        out
+    }
+
+    fn parameters_mut(&mut self) -> ModuleParamMut<'_> {
+        let mut out = ModuleParamMut::new();
+        match self {
+            LinearAdapter::Lora(l) => {
+                out.insert(std::rc::Rc::from("lora_a"), NestedValue::Value(&mut l.lora_a));
+                out.insert(std::rc::Rc::from("lora_b"), NestedValue::Value(&mut l.lora_b));
+            }
+            LinearAdapter::Dora(d) => {
+                out.insert(std::rc::Rc::from("lora_a"), NestedValue::Value(&mut d.lora_a));
+                out.insert(std::rc::Rc::from("lora_b"), NestedValue::Value(&mut d.lora_b));
+                out.insert(
+                    std::rc::Rc::from("magnitude"),
+                    NestedValue::Value(&mut d.magnitude),
+                );
+            }
+        }
+        out
+    }
+
+    fn trainable_parameters(&self) -> ModuleParamRef<'_> {
+        // Every leaf here IS trainable (frozen weight/bias are excluded
+        // above entirely) — identical to parameters().
+        self.parameters()
+    }
+
+    fn freeze_parameters(&mut self, _recursive: bool) {
+        // LoRA/DoRA params can't be frozen via this trait — the base weight
+        // (already frozen, and outside this tree) is the only thing that
+        // could be, and it isn't exposed here at all.
+    }
+
+    fn unfreeze_parameters(&mut self, _recursive: bool) {}
+
+    fn all_frozen(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    fn any_frozen(&self) -> Option<bool> {
+        Some(false)
     }
 }
 

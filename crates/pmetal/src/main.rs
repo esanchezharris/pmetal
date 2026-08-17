@@ -184,6 +184,56 @@ impl QuantizeMethod {
     }
 }
 
+/// Base-model / activation numeric precision for `pmetal train-audio --dtype`.
+///
+/// Controls ONLY the frozen base DiT's weights (and therefore its forward
+/// activations) — never the LoRA/DoRA adapter tensors or the AdamW
+/// optimizer's moment state, which stay fp32 unconditionally regardless of
+/// this flag (see `pmetal_lora::lora::LoraLinear::from_linear` and
+/// `pmetal_lora::dora::DoraLinear::from_linear`, both hardcoded to
+/// `Dtype::Float32` for their trainable tensors). Default `Fp32` preserves
+/// the exact pre-existing behavior byte-for-byte (an unconditional
+/// `upconvert_to_f32` call on the loaded checkpoint) — pass `--dtype bf16`
+/// (or `fp16`) to trade base-model precision for step-time speed on Apple
+/// Silicon's Metal/MLX backend. See `AudioDiffusionConfig`'s sibling flags
+/// for the same "default preserves old behavior, opt in for the new path"
+/// convention.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum TrainDtype {
+    /// fp32 — current default, exact pre-existing numerics. Strictly HIGHER
+    /// precision than the proven cloud recipe's own PyTorch Lightning
+    /// `bf16-mixed` training run, so this is a safe (if slow) starting
+    /// point, not a floor to defend.
+    #[default]
+    Fp32,
+    /// bf16 — wider dynamic range than fp16 (same exponent width as fp32),
+    /// matches the proven cloud baseline's own `bf16-mixed` precision
+    /// choice. Recommended over fp16 for that reason.
+    Bf16,
+    /// fp16 — narrower dynamic range than bf16; included for A/B comparison
+    /// only, no specific reason to prefer it over bf16 on this hardware.
+    Fp16,
+}
+
+// `TrainAudioArgs` (in `cli::train_audio`, which compiles unconditionally)
+// holds a `TrainDtype` field, so the enum above must stay available in every
+// build. The conversion to the bridge's own `Dtype` needs `pmetal-bridge`,
+// which is only pulled in by the `trainer`/`models`/`native-only` features —
+// gate just this `impl` (not the enum itself) so a minimal build without
+// those features still compiles.
+#[cfg(feature = "trainer")]
+impl TrainDtype {
+    /// Convert to the bridge's own `Dtype` enum used by
+    /// `stable_audio3::upconvert_to`.
+    pub fn to_bridge_dtype(self) -> pmetal_bridge::compat::Dtype {
+        match self {
+            TrainDtype::Fp32 => pmetal_bridge::compat::Dtype::Float32,
+            TrainDtype::Bf16 => pmetal_bridge::compat::Dtype::Bfloat16,
+            TrainDtype::Fp16 => pmetal_bridge::compat::Dtype::Float16,
+        }
+    }
+}
+
 /// Inference-context selection for `bench-workload`.
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
 pub enum WorkloadInferenceContext {
@@ -574,6 +624,16 @@ enum Commands {
     #[command(name = "embed-train")]
     #[cfg(feature = "trainer")]
     EmbedTrain(crate::cli::embed_train::EmbedTrainArgs),
+
+    /// Train a LoRA/DoRA adapter for the local Stable Audio 3 (SA3) DiT.
+    ///
+    /// Requires a real SA3-medium DiT weights checkpoint (see
+    /// `scripts/sa3_spike/convert_dit_to_safetensors.py`) and a precomputed
+    /// dataset manifest (see `scripts/sa3_precompute/precompute.py`). Runs
+    /// entirely locally via MLX — no cloud GPU rental required.
+    #[command(name = "train-audio")]
+    #[cfg(feature = "trainer")]
+    TrainAudio(crate::cli::train_audio::TrainAudioArgs),
 
     /// Multi-machine cluster operations: discover peers, form a Thunderbolt-
     /// preferred ring, and run distributed training or inference.
@@ -2467,6 +2527,71 @@ async fn tokio_main() -> anyhow::Result<()> {
                 !no_normalize,
                 log_every,
                 seed,
+            )
+            .await?;
+        }
+
+        #[cfg(feature = "trainer")]
+        Commands::TrainAudio(args) => {
+            let crate::cli::train_audio::TrainAudioArgs {
+                base_model,
+                dtype,
+                dataset,
+                lora_r,
+                lora_alpha,
+                use_dora,
+                learning_rate,
+                batch_size,
+                steps,
+                grad_accum,
+                seed,
+                warmup_steps,
+                output,
+                checkpoint_every,
+                log_every,
+                probe_every,
+                probe_clips,
+                weight_decay,
+                export_mosh,
+                resume_from,
+                allow_unsafe_step_count,
+                no_auto_chunk,
+                allow_oversized_batch,
+                ot_coupling,
+                sigma_matched_timesteps,
+                inpainting_mix,
+                no_dist_shift,
+                cfg_dropout,
+            } = args;
+            commands::train_audio::run_train_audio(
+                &base_model,
+                &dataset,
+                &output,
+                lora_r,
+                lora_alpha,
+                use_dora,
+                learning_rate,
+                batch_size,
+                steps,
+                grad_accum,
+                seed,
+                warmup_steps,
+                checkpoint_every,
+                log_every,
+                probe_every,
+                probe_clips,
+                weight_decay,
+                export_mosh,
+                resume_from.as_deref(),
+                allow_unsafe_step_count,
+                no_auto_chunk,
+                allow_oversized_batch,
+                ot_coupling,
+                sigma_matched_timesteps,
+                inpainting_mix,
+                !no_dist_shift,
+                cfg_dropout,
+                dtype,
             )
             .await?;
         }
