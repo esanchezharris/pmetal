@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """augment_crops.py — phase-shifted crop augmentation for a grid-tiled clip dataset.
 
-The bro-sa3 corpus is 33 x 20s clips cut by `make_clips.py grid` as CONTIGUOUS,
+The <corpus> corpus is 33 x 20s clips cut by `make_clips.py grid` as CONTIGUOUS,
 non-overlapping tiles of 4 songs (verified from the dataset's own manifest.json:
 per-song coverage 0..end with zero gaps). The original full-length sources are
 gone (demucs stems deleted), but contiguity means concatenating each song's
@@ -18,14 +18,14 @@ inherited from the original tile containing the crop's midpoint (per-clip BPM
 captions stay approximately right because neighbors of the same song share
 tempo).
 
-Output is a normal mosh-loras dataset dir (<id>.wav + <id>.txt + manifest.json)
+Output is a normal dataset dir (<id>.wav + <id>.txt + manifest.json)
 - feed it to the UNCHANGED precompute.py. Names sort so the original clips come
-first per song (`broi_00_00 < broi_00_x1_00`), keeping the eval probe's
+first per song (`<clip> < broi_00_x1_00`), keeping the eval probe's
 first-N-by-manifest-order clip selection identical to the un-augmented run.
 
 Usage:
-  python3 augment_crops.py --dataset-dir ~/mosh-loras/datasets/bro-sa3 \
-      --out-dir ~/mosh-loras/datasets/bro-sa3-crops3 --k 3
+  python3 augment_crops.py --dataset-dir $DATASETS/<corpus> \
+      --out-dir $DATASETS/<corpus>-crops3 --k 3
 """
 
 from __future__ import annotations

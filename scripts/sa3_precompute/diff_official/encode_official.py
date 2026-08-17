@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Task 1 diff tool: encode real bro-sa3 clips through the OFFICIAL torch
+"""Task 1 diff tool: encode real <corpus> clips through the OFFICIAL torch
 stable-audio-3 SAME-L autoencoder, exactly mirroring what
 scripts/pre_encode_dataset.py does for training (SampleDataset preprocessing
 + ae.encode), and dump the resulting latents (+ metadata) to .npy so they can
@@ -125,10 +125,10 @@ def encode_full_pipeline(ae, data_dir: Path, sample_size: int, device, pad_outpu
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dataset-dir", default=os.path.expanduser("~/mosh-loras/datasets/bro-sa3"))
+    ap.add_argument("--dataset-dir", default=os.path.expanduser("$DATASETS/<corpus>"))
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--sample-size", default="auto", help='"auto" or an int sample_size for the full SampleDataset path')
-    ap.add_argument("--clips", nargs="*", default=["broi_00_00", "broi_00_01"])
+    ap.add_argument("--clips", nargs="*", default=["<clip>", "<clip>"])
     ap.add_argument("--device", default=None)
     ap.add_argument("--pad-output", action="store_true", help="mirror pre_encode_dataset.py's --pad flag (default off)")
     args = ap.parse_args()

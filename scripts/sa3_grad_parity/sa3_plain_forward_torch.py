@@ -16,8 +16,8 @@ def main():
     model = load_base_model(dtype=torch.float32)
     model.eval()
 
-    lat_a, cross_a, gcond_a = load_sample("broi_00_00")
-    lat_b, cross_b, gcond_b = load_sample("broi_00_01")
+    lat_a, cross_a, gcond_a = load_sample("<clip>")
+    lat_b, cross_b, gcond_b = load_sample("<clip>")
     latents = torch.stack([lat_a, lat_b], dim=0).float()
     cross = torch.stack([cross_a, cross_b], dim=0).float()
     gcond = torch.stack([gcond_a, gcond_b], dim=0).float()

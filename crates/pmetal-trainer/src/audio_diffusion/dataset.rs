@@ -99,7 +99,7 @@ pub struct Sa3Batch {
     pub global_cond_raw: Array,
     /// Per-sample true clip duration in seconds, from the manifest's
     /// `duration_seconds` (NOT assumed to be a constant 20.0 — verified
-    /// 2026-08-13 against `bro-sa3-full/manifest.json`: 31/33 clips are
+    /// 2026-08-13 against `<corpus>-full/manifest.json`: 31/33 clips are
     /// exactly 20.0s, but one is 19.6s and one is 11.7s). This is the
     /// `seconds_total` the official trainer's `dist_shift` machinery keys
     /// off of (`training/diffusion.py::training_step`'s
@@ -456,7 +456,7 @@ mod tests {
         }
         let home = std::env::var("HOME").ok()?;
         let default = PathBuf::from(home)
-            .join(".cache/pmetal-sa3-precompute/bro-sa3-test/manifest.json");
+            .join(".cache/pmetal-sa3-precompute/<corpus>-test/manifest.json");
         if default.exists() { Some(default) } else { None }
     }
 
@@ -471,7 +471,7 @@ mod tests {
         };
 
         let mut loader = Sa3DataLoader::from_manifest(&path, 3, 20260812).expect("load manifest");
-        assert_eq!(loader.num_samples(), 8, "expected the 8-sample bro-sa3 test manifest");
+        assert_eq!(loader.num_samples(), 8, "expected the 8-sample <corpus> test manifest");
 
         let batches = loader.epoch_batches();
         let total: usize = batches.iter().map(|b| b.ids.len()).sum();
@@ -516,33 +516,33 @@ mod tests {
         let base_dir = path.parent().expect("manifest has a parent dir").to_path_buf();
         let entries = load_manifest(&path).expect("parse manifest");
 
-        // broi_00_00: distinct caption group, first sample.
-        let e0 = entries.iter().find(|e| e.id == "broi_00_00").expect("broi_00_00 present");
-        let s0 = load_sample(&base_dir, e0).expect("load broi_00_00");
-        assert!((abs_sum(&s0.latent) - 43511.269_5).abs() < 0.01, "latent sum mismatch for broi_00_00");
+        // <clip>: distinct caption group, first sample.
+        let e0 = entries.iter().find(|e| e.id == "<clip>").expect("<clip> present");
+        let s0 = load_sample(&base_dir, e0).expect("load <clip>");
+        assert!((abs_sum(&s0.latent) - 43511.269_5).abs() < 0.01, "latent sum mismatch for <clip>");
         assert!(
             (abs_sum(&s0.cross_attn_cond_raw) - 39203.546_9).abs() < 0.01,
-            "cross_attn_cond_raw sum mismatch for broi_00_00"
+            "cross_attn_cond_raw sum mismatch for <clip>"
         );
         assert!(
             (abs_sum(&s0.global_cond_raw) - 574.363_4).abs() < 0.01,
-            "global_cond_raw sum mismatch for broi_00_00"
+            "global_cond_raw sum mismatch for <clip>"
         );
 
-        // broi_00_06: the one sample with a DIFFERENT caption ("... dark, busy
+        // <clip>: the one sample with a DIFFERENT caption ("... dark, busy
         // percussion") in the test set — its cross_attn_cond_raw sum must
         // differ from the other seven (same duration -> same global_cond_raw,
         // different prompt -> different cross_attn_cond_raw).
-        let e6 = entries.iter().find(|e| e.id == "broi_00_06").expect("broi_00_06 present");
-        let s6 = load_sample(&base_dir, e6).expect("load broi_00_06");
-        assert!((abs_sum(&s6.latent) - 43542.015_6).abs() < 0.01, "latent sum mismatch for broi_00_06");
+        let e6 = entries.iter().find(|e| e.id == "<clip>").expect("<clip> present");
+        let s6 = load_sample(&base_dir, e6).expect("load <clip>");
+        assert!((abs_sum(&s6.latent) - 43542.015_6).abs() < 0.01, "latent sum mismatch for <clip>");
         assert!(
             (abs_sum(&s6.cross_attn_cond_raw) - 44067.445_3).abs() < 0.01,
-            "cross_attn_cond_raw sum mismatch for broi_00_06"
+            "cross_attn_cond_raw sum mismatch for <clip>"
         );
         assert!(
             (abs_sum(&s6.global_cond_raw) - 574.363_4).abs() < 0.01,
-            "global_cond_raw sum mismatch for broi_00_06"
+            "global_cond_raw sum mismatch for <clip>"
         );
         // Sanity: this is the whole point of the pin above — a caption change
         // must move cross_attn_cond_raw but leave the (same-duration)

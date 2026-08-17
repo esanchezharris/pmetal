@@ -127,7 +127,7 @@ pub struct TrainAudioArgs {
     /// as `<output>/mosh_lora.safetensors`, in ADDITION to (not instead of)
     /// pmetal's own native `lora_weights.safetensors` + `metadata.json`
     /// checkpoints. Consumable directly by
-    /// `/Users/emiliosanchez-harris/Mosh/service/sa3/lora_merge.py` with no
+    /// `$MOSH_SERVICE/sa3/lora_merge.py` with no
     /// code changes on that side.
     #[arg(long = "export-mosh")]
     pub export_mosh: bool,
@@ -216,7 +216,7 @@ pub struct TrainAudioArgs {
     /// `--batch-size` > 1. See
     /// `pmetal_trainer::audio_diffusion::loss::ot_couple_noise` for the
     /// ported algorithm. Trial 1 of the 2026-08-12 research push
-    /// (`~/mosh-loras/work/pmetal-sa3-research-prompt.md`).
+    /// (`$WORK/pmetal-sa3-research-prompt.md`).
     #[arg(long = "ot-coupling")]
     pub ot_coupling: bool,
 
@@ -226,7 +226,7 @@ pub struct TrainAudioArgs {
     /// (matches the official recipe's own sampler). See
     /// `pmetal_trainer::audio_diffusion::loss::sample_sigma_matched_timesteps`.
     /// Trial 2 of the 2026-08-12 research push
-    /// (`~/mosh-loras/work/pmetal-sa3-research-prompt.md`).
+    /// (`$WORK/pmetal-sa3-research-prompt.md`).
     #[arg(long = "sigma-matched-timesteps")]
     pub sigma_matched_timesteps: bool,
 

@@ -17,15 +17,15 @@ sample under `tensors/`.
 ```bash
 ~/AI/stable-audio-3/optimized/mlx/.venv/bin/python \
   ~/AI/pmetal/scripts/sa3_precompute/precompute.py \
-  --dataset-dir ~/mosh-loras/datasets/<your-dataset> \
+  --dataset-dir $DATASETS/<your-dataset> \
   --out-dir ~/AI/pmetal/scripts/sa3_precompute/out/<your-dataset>-full
 ```
 
-Dataset directory convention (matches `~/mosh-loras/datasets/`): one `<id>.wav` +
+Dataset directory convention (matches `$DATASETS/`): one `<id>.wav` +
 `<id>.txt` (caption) sidecar pair per sample, no subdirectories. `--limit N` trims to
 the first N samples (sorted) for a quick test run before committing to the full set.
 
-**Measured**: 33 real samples (bro-sa3 dataset) processed in **~26 seconds** total
+**Measured**: 33 real samples (<corpus> dataset) processed in **~26 seconds** total
 (model load dominates; per-sample encode is fast). Zero skips, zero NaN/zero latent sums.
 
 ### 2. Train
@@ -68,7 +68,7 @@ on a partial load; a silent partial load is the most dangerous failure mode here
 "runs" and produces plausible-but-wrong output with, again, a perfectly healthy loss curve).
 
 ```bash
-CARGO_TARGET_DIR=/Users/emiliosanchez-harris/AI/pmetal/target cargo build --release -p pmetal   # if not already built
+CARGO_TARGET_DIR=$PMETAL/target cargo build --release -p pmetal   # if not already built
 
 ./target/release/pmetal train-audio \
   --base-model ~/.cache/pmetal-sa3-spike/dit_medium_BASE_f16.safetensors \
@@ -179,7 +179,7 @@ now closed — see above.
 ### 3. Merge + audition (via Mosh's real, unmodified production engine)
 
 The exported `<output-dir>/mosh_lora.safetensors` is consumable directly by
-`/Users/emiliosanchez-harris/Mosh/service/sa3/lora_merge.py` — **zero code changes** on
+`$MOSH_SERVICE/sa3/lora_merge.py` — **zero code changes** on
 that side. The verified pattern (a throwaway script, not part of this repo) imports
 Mosh's `service/sa3/engine.py` in place and drives the real production runtime
 LoRA-apply + 8-step pingpong render path:
@@ -211,7 +211,7 @@ Run under the SA3 MLX venv:
 | batch size | 1 |
 | steps | 1200 (chunked 600+600 via faithful `--resume-from`, see ceiling above) |
 | seed | 42 (same seed both legs — faithful resume restores the actual RNG state, no "effective seed" derivation needed anymore) |
-| dataset | 33 real samples, `~/mosh-loras/datasets/bro-sa3` |
+| dataset | 33 real samples, `$DATASETS/<corpus>` |
 
 ## Known limitations
 
@@ -263,7 +263,7 @@ throughout (~0.6-1.1) with no divergence or blow-up.
 ## A/B result summary (across five local runs, vs. the cloud baseline)
 
 Every local adapter vs. the existing cloud-trained baseline
-(`~/mosh-loras/artifacts/bro-sa3.safetensors`, same dataset, same nominal
+(`$WORK/artifacts/<corpus>.safetensors`, same dataset, same nominal
 hyperparameters), rendered through the same Mosh production engine, 3 prompts × 2 seeds
 each, taste-sim = median CLAP cosine similarity against the training corpus:
 
@@ -292,7 +292,7 @@ for a NEW investigation, not chased further here — see the plan's own note tha
 bf16-mixed vs. fp16 training precision is the main unexplored difference from the cloud
 recipe. **A human listen is still required** to judge whether any of these adapters are
 unusable, merely weaker, or stylistically different in a way these metrics don't fully
-capture — rendered clips are at `~/mosh-loras/work/pmetal-phase6-run5/renders/` (and the
+capture — rendered clips are at `$WORK/pmetal-phase6-run5/renders/` (and the
 equivalent `-run1`/`-run2`/`-run3` directories for the earlier runs).
 
 **RESOLVED, 2026-08-13** — the quiet-output / taste-sim gap this whole section describes

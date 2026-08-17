@@ -73,7 +73,7 @@
 //! see the project plan's "exclude `seconds_total`" decision).
 //!
 //! **Minibatch OT (optimal-transport) noise coupling** — 2026-08-12 Trial 1
-//! (`~/mosh-loras/work/pmetal-sa3-research-prompt.md`, top-suspect
+//! (`$WORK/pmetal-sa3-research-prompt.md`, top-suspect
 //! candidate): NOW PORTED, see [`ot_couple_noise`] below. `train_lora.py`
 //! (the real cloud entry point) hardcodes `ot_coupling=True` unconditionally
 //! (line 187 — not a CLI flag), so every known-good cloud-trained adapter
@@ -208,7 +208,7 @@ pub fn sample_rectified_flow_timesteps(batch_size: usize, rng: &mut impl Rng) ->
 
 // ── Trial 2 (2026-08-12): sigma-schedule-matched timestep sampling ────────
 //
-// `~/mosh-loras/work/pmetal-sa3-research-prompt.md` candidate 2: the
+// `$WORK/pmetal-sa3-research-prompt.md` candidate 2: the
 // `trunc_logit_normal` sampler above draws `t` from a continuous
 // distribution spanning roughly `(0, 0.925]`, but Mosh's deployed inference
 // sampler (`~/Mosh/service/sa3/engine.py`, read-only — `self.STEPS = 8`
@@ -662,7 +662,7 @@ mod tests {
 
     /// Same draw, now run through [`apply_dist_shift`] at `L=216` (this
     /// dataset's dominant `t_lat`, clamps to `min_length=256` -> `mu=0.5`
-    /// regardless of the exact duration for every clip in `bro-sa3-full`,
+    /// regardless of the exact duration for every clip in `<corpus>-full`,
     /// since all of them are well under 256 latent tokens). Report predicts
     /// peak ~0.66, ~9.5% mass > 0.9.
     #[test]
@@ -835,7 +835,7 @@ mod tests {
         // one derivation removed from ground truth) — see this test's
         // sibling verification in the task notes. seconds_total=20.0 ->
         // effective_seq_len = ceil(20*44100/4096) = 216 -> clamped to 256 ->
-        // mu = -(0.5 + 0) = -0.5, matching every clip in `bro-sa3-full`
+        // mu = -(0.5 + 0) = -0.5, matching every clip in `<corpus>-full`
         // (max t_lat there is 216, always clamps to the 256 floor).
         let cases: [(f32, f32); 5] = [
             (0.1, 0.154_828_1),

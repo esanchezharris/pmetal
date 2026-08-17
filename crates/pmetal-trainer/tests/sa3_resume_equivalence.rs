@@ -5,7 +5,7 @@
 //! full design this proves).
 //!
 //! Two tests, both gated on real local assets (real SA3 DiT weights + the
-//! real 33-sample `bro-sa3-full` precompute manifest — skip cleanly, same
+//! real 33-sample `<corpus>-full` precompute manifest — skip cleanly, same
 //! convention every other real-weight test in this codebase uses, if
 //! either is absent):
 //!
@@ -70,15 +70,26 @@ fn sa3_dit_weights_path() -> Option<PathBuf> {
     if default.exists() { Some(default) } else { None }
 }
 
-/// The REAL 33-sample `bro-sa3-full` precompute manifest — the same dataset
-/// run2/run3/run5 train on (as opposed to the 8-sample `bro-sa3-test`
+/// The REAL 33-sample `<corpus>-full` precompute manifest — the same dataset
+/// run2/run3/run5 train on (as opposed to the 8-sample `<corpus>-test`
 /// fixture other tests in this crate use).
 fn sa3_full_manifest_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("SA3_FULL_MANIFEST") {
         return Some(PathBuf::from(p));
     }
-    let default = workspace_root().join("scripts/sa3_precompute/out/bro-sa3-full/manifest.json");
-    if default.exists() { Some(default) } else { None }
+    // Corpus-name-agnostic: take the first precomputed dataset present under
+    // scripts/sa3_precompute/out/. Deliberately NOT a hardcoded corpus name —
+    // these tests must run against whatever corpus a given checkout has
+    // precomputed, and must not embed a private dataset identifier.
+    let out = workspace_root().join("scripts/sa3_precompute/out");
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&out)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("manifest.json"))
+        .filter(|p| p.exists())
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
 }
 
 fn load_real_base_model(weights_path: &Path) -> Sa3Dit {

@@ -46,7 +46,7 @@ pub(crate) async fn run_train_audio(
     use std::collections::HashMap;
 
     /// Safe per-process step ceiling. Measured on a reference M1 Max: three
-    /// independent full-scratch 1200-step runs of the real 33-sample bro-sa3
+    /// independent full-scratch 1200-step runs of the real 33-sample <corpus>
     /// dataset each crashed at step ~700-750 with `[metal::malloc] Resource
     /// limit (499000) exceeded`, regardless of periodic `clear_cache()` or
     /// fully evaluating every live array (params + AdamW moments + loss)

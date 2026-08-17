@@ -5,8 +5,8 @@ Local-only, no cloud dependency. Run with the stable-audio-3 MLX venv:
 
     ~/AI/stable-audio-3/optimized/mlx/.venv/bin/python \\
         ~/AI/pmetal/scripts/sa3_precompute/precompute.py \\
-        --dataset-dir ~/mosh-loras/datasets/bro-sa3 \\
-        --out-dir ~/AI/pmetal/scripts/sa3_precompute/out/bro-sa3-test \\
+        --dataset-dir $DATASETS/<corpus> \\
+        --out-dir ~/AI/pmetal/scripts/sa3_precompute/out/<corpus>-test \\
         --limit 8
 
 What this produces, and why (see the plan at
@@ -144,7 +144,7 @@ def find_samples(dataset_dir: Path, limit: int | None) -> list[tuple[str, Path, 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset-dir", required=True, help="Directory of <id>.wav + <id>.txt sidecar pairs "
-                                                           "(mosh-loras convention, e.g. datasets/bro-sa3/).")
+                                                           "(<id>.wav + <id>.txt convention, e.g. datasets/<corpus>/).")
     ap.add_argument("--out-dir", required=True, help="Output directory for manifest.json + tensors/.")
     ap.add_argument("--limit", type=int, default=None, help="Max samples to process (default: all).")
     args = ap.parse_args()

@@ -1,5 +1,5 @@
 //! Inpainting-mask mixing — Trial 3 of the 2026-08-13 research push
-//! (`~/mosh-loras/work/pmetal-sa3-research-prompt.md`), attempted after
+//! (`$WORK/pmetal-sa3-research-prompt.md`), attempted after
 //! Trial 1 (minibatch OT coupling, `loss.rs::ot_couple_noise`) and Trial 2
 //! (sigma-schedule-matched timesteps, `loss.rs::sample_sigma_matched_timesteps`)
 //! both came back below the "+0.05 taste-sim" bar.

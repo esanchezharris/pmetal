@@ -58,7 +58,7 @@ from stable_audio_3.models.lora.model import add_lora_by_name  # noqa: E402
 from functools import partial  # noqa: E402
 
 NPZ_PATH = REPO / "optimized" / "mlx" / "models" / "mlx" / "dit_medium_f16.npz"
-PRECOMPUTE_DIR = Path.home() / "AI" / "pmetal" / "scripts" / "sa3_precompute" / "out" / "bro-sa3-full"
+PRECOMPUTE_DIR = Path.home() / "AI" / "pmetal" / "scripts" / "sa3_precompute" / "out" / "<corpus>-full"
 
 EXCLUDED_KEYS = {
     "cond.padding_embedding",
@@ -196,8 +196,8 @@ def load_sample(sample_id: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workdir", required=True)
-    ap.add_argument("--sample-a", default="broi_00_00")
-    ap.add_argument("--sample-b", default="broi_00_01")
+    ap.add_argument("--sample-a", default="<clip>")
+    ap.add_argument("--sample-b", default="<clip>")
     ap.add_argument("--t-a", type=float, default=0.5)
     ap.add_argument("--t-b", type=float, default=0.9)
     ap.add_argument("--noise-seed", type=int, default=777)

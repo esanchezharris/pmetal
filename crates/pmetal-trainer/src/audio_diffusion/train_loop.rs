@@ -701,7 +701,7 @@ mod tests {
         }
         let home = std::env::var("HOME").ok()?;
         let default = std::path::PathBuf::from(home)
-            .join(".cache/pmetal-sa3-precompute/bro-sa3-test/manifest.json");
+            .join(".cache/pmetal-sa3-precompute/<corpus>-test/manifest.json");
         if default.exists() { Some(default) } else { None }
     }
 
@@ -859,7 +859,7 @@ mod tests {
 
     /// The Phase 4 "done" bar's actual "can it learn anything" check: a
     /// small, trivially-overfittable real dataset (3 of the 8 real
-    /// `bro-sa3-test` samples, all sharing the same prompt/duration — see
+    /// `<corpus>-test` samples, all sharing the same prompt/duration — see
     /// the manifest) trained for enough steps that loss should visibly
     /// trend down, not just "not crash". Also doubles as the NaN/Inf check
     /// (every step's loss is asserted finite).

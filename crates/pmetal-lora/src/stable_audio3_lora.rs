@@ -49,7 +49,7 @@
 //! documented `||W||_col`-only approximation (fast, but drifts from the
 //! exact merged weight as the adapter strengthens); `forward_exact` computes
 //! the norm on `V = W + scale*(B@A)`, matching
-//! `/Users/emiliosanchez-harris/Mosh/service/sa3/lora_merge.py::apply_dora`
+//! `$MOSH_SERVICE/sa3/lora_merge.py::apply_dora`
 //! and `DoraLinear::merge()` bit-for-bit. This is load-bearing for Phase 5
 //! (checkpoint export): training-time forward must match Mosh's production
 //! merge math exactly, not approximately. For plain LoRA (non-DoRA),

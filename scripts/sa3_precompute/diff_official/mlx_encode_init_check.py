@@ -1,3 +1,4 @@
+import os
 #!/usr/bin/env python
 """Third triangulation leg for Task 1: replicate Mosh's `SA3Engine.encode_init`
 (service/sa3/engine.py, read-only reference — NOT imported, logic mirrored
@@ -32,9 +33,9 @@ from safetensors.numpy import load_file
 import sa3_mlx as S
 from weights import ensure_local
 
-CLIPS = ["broi_00_00", "broi_00_01"]
-DATASET_DIR = Path.home() / "mosh-loras" / "datasets" / "bro-sa3"
-OURS_DIR = Path.home() / "AI" / "pmetal" / "scripts" / "sa3_precompute" / "out" / "bro-sa3-full"
+CLIPS = ["<clip>", "<clip>"]
+DATASET_DIR = Path(os.environ.get("SA3_DATASET_DIR", "datasets/<corpus>"))
+OURS_DIR = Path.home() / "AI" / "pmetal" / "scripts" / "sa3_precompute" / "out" / "<corpus>-full"
 
 
 def main():

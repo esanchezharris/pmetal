@@ -31,7 +31,7 @@
 //! have no padding to mask). Minibatch OT coupling WAS in that "out of
 //! scope" list originally but is now ported — see `ot_coupling` below and
 //! `loss.rs::ot_couple_noise`'s doc comment (Trial 1,
-//! `~/mosh-loras/work/pmetal-sa3-research-prompt.md`).
+//! `$WORK/pmetal-sa3-research-prompt.md`).
 
 use std::path::PathBuf;
 
@@ -105,7 +105,7 @@ pub struct AudioDiffusionConfig {
     /// `Linear` MLPs that happen to project INTO an embedding space (SA3's
     /// own naming convention). `default_classifier` silently reclassified
     /// them as `ParamClass::Embedding`, so every local run to date
-    /// (`~/mosh-loras/work/pmetal-phase6-run{1..5}`) trained them at HALF
+    /// (`$WORK/pmetal-phase6-run{1..5}`) trained them at HALF
     /// the recipe's learning rate (`embedding_lr` defaults to `5e-5`,
     /// `learning_rate` is `1e-4` — and the SA3 path never called
     /// `AdamW::with_embedding_lr`/`with_classifier` to override either).
@@ -133,7 +133,7 @@ pub struct AudioDiffusionConfig {
     /// local run's behavior is unchanged unless explicitly opted in via
     /// `pmetal train-audio --ot-coupling` — this is Trial 1 of the
     /// 2026-08-12 research push
-    /// (`~/mosh-loras/work/pmetal-sa3-research-prompt.md`), evaluated
+    /// (`$WORK/pmetal-sa3-research-prompt.md`), evaluated
     /// against the run3 (batch=4) baseline before being considered for a
     /// new default. Only takes effect for `batch_size > 1` (a single-sample
     /// batch has only one possible assignment — matches the reference's own
@@ -144,7 +144,7 @@ pub struct AudioDiffusionConfig {
     /// (`loss.rs::deployed_sigma_schedule(8, 1.0)[..8]`) instead of the
     /// official recipe's continuous `trunc_logit_normal` distribution. Trial
     /// 2 of the 2026-08-12 research push
-    /// (`~/mosh-loras/work/pmetal-sa3-research-prompt.md`): the fine-tune's
+    /// (`$WORK/pmetal-sa3-research-prompt.md`): the fine-tune's
     /// t-distribution may need to match the DEPLOYED few-step sampler's
     /// sigma schedule, since 8-step inference only ever evaluates the DiT at
     /// 8 sparse `t` values while `trunc_logit_normal` trains over the full

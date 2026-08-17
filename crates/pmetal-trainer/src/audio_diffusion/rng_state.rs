@@ -13,7 +13,7 @@
 //! a continuous run would have, and cold-started the optimizer's momentum
 //! every leg. Measured effect: a chunked 1200-step run's adapter landed at
 //! roughly half the cloud baseline's delta-Frobenius norm (run2/run3 vs
-//! `bro-sa3.safetensors`) even at equal total step count.
+//! `<corpus>.safetensors`) even at equal total step count.
 //!
 //! This module makes checkpoint resume an exact continuation instead, by
 //! capturing and restoring every source of randomness a training step

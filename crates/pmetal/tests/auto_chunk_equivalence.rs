@@ -38,8 +38,19 @@ fn sa3_full_manifest_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("SA3_FULL_MANIFEST") {
         return Some(PathBuf::from(p));
     }
-    let default = workspace_root().join("scripts/sa3_precompute/out/bro-sa3-full/manifest.json");
-    if default.exists() { Some(default) } else { None }
+    // Corpus-name-agnostic: take the first precomputed dataset present under
+    // scripts/sa3_precompute/out/. Deliberately NOT a hardcoded corpus name —
+    // these tests must run against whatever corpus a given checkout has
+    // precomputed, and must not embed a private dataset identifier.
+    let out = workspace_root().join("scripts/sa3_precompute/out");
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(&out)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path().join("manifest.json"))
+        .filter(|p| p.exists())
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
 }
 
 /// One `pmetal train-audio` subprocess with the shared recipe. `extra` adds

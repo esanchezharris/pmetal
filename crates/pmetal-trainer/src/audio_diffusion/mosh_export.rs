@@ -6,7 +6,7 @@
 //! `Sa3DitLora::flatten_params()` map that [`super::train_loop`]'s native
 //! checkpoint writer (`crate::checkpoint::CheckpointManager`) already
 //! produces — into the EXACT safetensors schema
-//! `/Users/emiliosanchez-harris/Mosh/service/sa3/lora_merge.py` expects, with
+//! `$MOSH_SERVICE/sa3/lora_merge.py` expects, with
 //! **zero changes to that file**. This is a second, additional export
 //! format alongside pmetal's own native `lora_weights.safetensors` +
 //! `metadata.json` (Phase 4), not a replacement.
@@ -218,7 +218,7 @@ fn f32_bytes(arr: &Array) -> (Vec<usize>, Vec<u8>) {
 /// `train_loop::AudioDiffusionTrainer::save_checkpoint`, whose native
 /// pmetal-format checkpoint this is an ADDITIONAL, alternate export of, not
 /// a replacement) to the exact schema
-/// `/Users/emiliosanchez-harris/Mosh/service/sa3/lora_merge.py` expects.
+/// `$MOSH_SERVICE/sa3/lora_merge.py` expects.
 ///
 /// `rank`/`alpha` come from the same `LoraConfig` the training run used
 /// (`AudioDiffusionConfig::lora`); `use_dora` selects the
@@ -418,7 +418,7 @@ mod tests {
     // Per the plan's explicit call to "TEST the round-trip explicitly (Rust
     // key -> your inverse -> Python's forward -> should equal the original
     // Rust key)": shells out to Python to import
-    // `/Users/emiliosanchez-harris/Mosh/service/sa3/lora_merge.py` UNMODIFIED
+    // `$MOSH_SERVICE/sa3/lora_merge.py` UNMODIFIED
     // and call its own `map_module_to_npz_key` on every one of the 228
     // torch module paths this file's inversion produces, then checks the
     // result is a key that's ACTUALLY PRESENT in the real
@@ -427,7 +427,7 @@ mod tests {
     // or the real npz isn't available in this environment.
 
     fn mosh_lora_merge_path() -> Option<std::path::PathBuf> {
-        let p = std::path::PathBuf::from("/Users/emiliosanchez-harris/Mosh/service/sa3/lora_merge.py");
+        let p = std::path::PathBuf::from("$MOSH_SERVICE/sa3/lora_merge.py");
         if p.exists() { Some(p) } else { None }
     }
 
