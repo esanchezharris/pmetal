@@ -309,3 +309,70 @@ faithful-1200 confirmation (run16). The precision/render-path theory this sectio
 was never wrong to flag, just not the actual cause — the loss curve's health throughout
 every one of runs 1-11 is itself the tell: an ARC-trained adapter converges just as cleanly
 as a BASE-trained one, it just converges toward the wrong teacher's behavior.
+
+## Recipes: there is no single best one
+
+Measured across three corpora (33, 189 and 424 clips), **no one recipe won
+everywhere** — and the differences are audible, not just numeric:
+
+| corpus size | epochs that worked | note |
+|---|---|---|
+| ~33 clips | ~145 | smooth probe descent to the last step |
+| ~189 clips | ~44 | 25 epochs was clearly undertrained (−0.14 taste_sim) |
+| ~424 clips | ~11 | already near its cloud reference |
+
+Epoch count is the dominant knob and it does **not** transfer between
+corpora: a count that undertrains one corpus can be right for another. Do
+not rule a hyperparameter out for corpus A using evidence from corpus B.
+
+More importantly, "best score" and "best sounding" diverged. On one corpus a
+25-epoch adapter had *better character* by ear than the 44-epoch adapter
+that scored 0.14 higher — less faithful to the corpus, more interesting to
+use. **Ship a fast, safe default; expose the knobs; let the user audition.**
+
+### Default recipe (fastest that is also known-good)
+
+```
+--batch-size 4 --steps <146 * clips / 4> --lora-r 16 --lora-alpha 16 --use-dora
+```
+
+Roughly 1.1 s/step on an M1 Max with heavy apps closed (~22 min for 1200
+steps). Falls back automatically: the CLI refuses a batch size whose
+estimated footprint exceeds 70% of RAM (see `estimate_footprint_gb`), so on
+a busier machine use `--batch-size 2 --grad-accum 2` for the same effective
+batch at ~31 GB instead of ~49 GB.
+
+### Knobs worth exposing to users
+
+- `--steps` — the highest-leverage control; scale with corpus size, then
+  audition several checkpoints (`--checkpoint-every`) rather than assuming
+  the last one is best.
+- `--batch-size` / `--grad-accum` — purely a memory/speed trade. Effective
+  batch = batch_size x grad_accum; pick the largest batch that fits, then
+  use accumulation to reach the target effective batch.
+- `--lora-r` / `--lora-alpha` — capacity. Untested above 16 here.
+- `--probe-every` — in-run diagnostic. Useful for spotting divergence;
+  **not** a quality signal (see below).
+
+### Settings that measured WORSE (do not enable by default)
+
+- `--ot-coupling`: −0.04 on a 4-song corpus and −0.10 on a 22-song corpus,
+  in matched single-variable A/Bs, at ~3.5x the step time. The official
+  upstream recipe hardcodes it ON; this port deliberately defaults it OFF.
+- `--inpainting-mix`: train/serve mismatch (the deployed engine always
+  passes `local_add_cond=None`).
+- Crop augmentation (`augment_crops.py`): more variety by ear, but
+  "blurrier, less committed" — useful as an option, wrong as a default.
+
+### Evaluate on the task you actually use
+
+Prompt-only generation is a weak proxy. If the adapter will be used to
+re-imagine existing audio, evaluate it that way (init latents + partial
+noise), because the init dominates early steps and the adapter only acts on
+top of existing structure. An adapter can look level on prompt metrics and
+differ in that setting.
+
+Also: the CLAP-style judge is not bit-deterministic (~±0.005 scoring the
+identical wavs), while training and rendering ARE bit-exact. Treat sub-0.015
+score differences as unresolved, and always compare output diversity against
+the BASE model, never against another adapter.
